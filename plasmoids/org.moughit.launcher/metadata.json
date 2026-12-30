@@ -1,0 +1,23 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Moughit"
+            }
+        ],
+        "Category": "Application Launchers",
+        "Description": "Centered deep-obsidian Material 3 Expressive application launcher (blur-free)",
+        "EnabledByDefault": true,
+        "Icon": "/usr/share/icons/cachyos.svg",
+        "Id": "org.moughit.launcher",
+        "License": "GPL-3.0-or-later",
+        "Name": "Iron AppGrid Launcher",
+        "Version": "1.0.0",
+        "Website": ""
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-Provides": [
+        "org.kde.plasma.launchermenu"
+    ]
+}

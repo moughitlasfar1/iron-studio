@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Iron Command Palette
+Comment=Instant keyboard-first Iron Studio profile & mode palette (Super+Shift+I)
+Exec=@LOCAL_BIN@/iron-palette
+Icon=iron-studio
+NoDisplay=true
+Terminal=false
+StartupNotify=false
+StartupWMClass=org.moughit.ironpalette
+X-KDE-GlobalAccel-CommandShortcut=true

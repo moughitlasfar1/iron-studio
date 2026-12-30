@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "KPlugin": {
+        "Id": "org.moughit.ironmedia",
+        "Name": "Iron Now Playing",
+        "Description": "Compact dark-obsidian MPRIS media player card",
+        "Icon": "media-playback-start",
+        "Category": "Multimedia",
+        "Version": "1.0",
+        "License": "GPL-3.0-or-later",
+        "Authors": [{ "Name": "Moughit" }]
+    }
+}

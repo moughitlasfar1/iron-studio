@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "KPlugin": {
+        "Id": "org.moughit.minimalweather",
+        "Name": "Minimal Weather & City",
+        "Description": "Ultra-clean floating Kenitra weather widget with crescent moon/sun icon",
+        "Icon": "weather-few-clouds",
+        "Category": "Environment and Weather",
+        "Version": "1.0",
+        "License": "GPL-3.0-or-later",
+        "Authors": [{ "Name": "Moughit" }]
+    }
+}

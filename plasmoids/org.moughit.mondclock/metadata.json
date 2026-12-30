@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "KPlugin": {
+        "Id": "org.moughit.mondclock",
+        "Name": "Mond Hero Clock",
+        "Description": "Wide-tracked geometric Rainmeter Mond-inspired hero weekday, date, and 24h clock",
+        "Icon": "preferences-system-time",
+        "Category": "Date and Time",
+        "Version": "1.0",
+        "License": "GPL-3.0-or-later",
+        "Authors": [{ "Name": "Moughit" }]
+    }
+}

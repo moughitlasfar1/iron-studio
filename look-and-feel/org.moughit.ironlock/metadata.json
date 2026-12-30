@@ -1,0 +1,16 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Moughit"
+            }
+        ],
+        "Description": "LunariaOS-style blur-free obsidian lock screen with 5 layout presets, font picker, and safe PAM fallback",
+        "Id": "org.moughit.ironlock",
+        "License": "GPL-2.0-or-later",
+        "Name": "Iron Lock",
+        "Version": "1.0"
+    },
+    "X-Plasma-APIVersion": "2"
+}

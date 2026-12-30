@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <group name="General">
+    <entry name="surfaceMode" type="String"><default>transparent</default></entry>
+    <entry name="surfaceColor" type="String"><default>#0b0d12</default></entry>
+    <entry name="surfaceAlpha" type="Double"><default>0.85</default></entry>
+    <entry name="cornerRadius" type="Int"><default>22</default></entry>
+    <entry name="rimColor" type="String"><default>#cdd6f4</default></entry>
+    <entry name="rimAlpha" type="Double"><default>0.14</default></entry>
+    <entry name="rimWidth" type="Int"><default>1</default></entry>
+    <entry name="accentColor" type="String"><default>#94e2d5</default></entry>
+    <entry name="fontFamily" type="String"><default>Space Grotesk</default></entry>
+    <entry name="city" type="String"><default>Kenitra</default></entry>
+    <entry name="latitude" type="Double"><default>34.261</default></entry>
+    <entry name="longitude" type="Double"><default>-6.5802</default></entry>
+  </group>
+</kcfg>

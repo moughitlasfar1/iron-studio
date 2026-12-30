@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "KPlugin": {
+        "Id": "org.moughit.animequote",
+        "Name": "Anime Pulse Quote Card",
+        "Description": "Rotating minimalist anime quote card with click-to-next and inline custom quote editing",
+        "Icon": "bookmarks",
+        "Category": "Miscellaneous",
+        "Version": "1.0",
+        "License": "GPL-3.0-or-later",
+        "Authors": [{ "Name": "Moughit" }]
+    }
+}

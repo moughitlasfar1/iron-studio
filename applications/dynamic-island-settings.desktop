@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Dynamic Island Settings
+Comment=Configure Dynamic Island pill appearance and modules
+Icon=configure
+Exec=dynamic-island-settings
+Categories=Settings;DesktopSettings;
+Keywords=island;dynamic;media;notifications;

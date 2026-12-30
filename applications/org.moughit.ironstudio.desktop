@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Iron Studio
+Comment=Full GUI profile switcher, wallpaper palette sync, dock & top bar configurator
+Icon=iron-studio
+Exec=@LOCAL_BIN@/iron-studio
+Terminal=false
+StartupWMClass=org.moughit.ironstudio
+Categories=Settings;DesktopSettings;
+Keywords=iron;studio;theme;dock;panel;colorizer;island;zen;creator;profile;matugen;

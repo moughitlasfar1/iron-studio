@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IRON_STUDIO="$HOME/.local/bin/iron-studio"
+ACTIVE_PROFILE="$HOME/.config/iron-studio/active-profile"
+ACTIVE_MODE="$HOME/.config/iron-studio/active-mode"
+STATE_FILE="$HOME/.config/iron-mode.state"
+CMD="${1:-status}"
+
+case "$CMD" in
+    status)
+        if [[ -f "$ACTIVE_PROFILE" ]]; then
+            cat "$ACTIVE_PROFILE"
+        elif [[ -f "$STATE_FILE" ]]; then
+            cat "$STATE_FILE"
+        else
+            echo "smooth-dark"
+        fi
+        ;;
+    mode)
+        if [[ -f "$ACTIVE_MODE" ]]; then
+            cat "$ACTIVE_MODE"
+        else
+            echo "standard"
+        fi
+        ;;
+    list)
+        exec python3 "$IRON_STUDIO" --list-profiles
+        ;;
+    save)
+        shift || true
+        if [[ $# -lt 1 ]]; then
+            echo "Usage: iron-mode save <profile-name>" >&2
+            exit 2
+        fi
+        exec python3 "$IRON_STUDIO" --save-profile "$*"
+        ;;
+    sync-colors|sync)
+        shift || true
+        exec python3 "$IRON_STUDIO" --sync-wallpaper "$@"
+        ;;
+    export)
+        shift || true
+        if [[ $# -lt 2 ]]; then
+            echo "Usage: iron-mode export <profile-id> <dest.ironprofile>" >&2
+            exit 2
+        fi
+        exec python3 "$IRON_STUDIO" --export-profile "$1" "$2"
+        ;;
+    import)
+        shift || true
+        if [[ $# -lt 1 ]]; then
+            echo "Usage: iron-mode import <src.ironprofile>" >&2
+            exit 2
+        fi
+        exec python3 "$IRON_STUDIO" --import-profile "$1"
+        ;;
+    standard|zen|creator)
+        exec python3 "$IRON_STUDIO" --apply-mode "$CMD"
+        ;;
+    -h|--help|help)
+        echo "Usage: iron-mode {standard|zen|creator|smooth-dark|midnight-glass|coding-zen|material-expressive|<custom>|sync-colors [img]|export <id> <file>|import <file>|list|save <name>|mode|status}"
+        ;;
+    *)
+        exec python3 "$IRON_STUDIO" --apply-profile "$CMD"
+        ;;
+esac

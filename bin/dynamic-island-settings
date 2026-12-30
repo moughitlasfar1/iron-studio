@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Dynamic Island Settings (GTK4/Libadwaita, zero daemon).
+
+Exposes Visibility Mode, Shape, Blur-Free Theme Preset, Smart Greetings,
+Quick Notes access, and a 1-click button to open full Plasma widget settings.
+Pass --plasma to jump straight to the Plasma widget settings dialog.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+QUICK_NOTE_FILE = Path.home() / ".local/share/org.eslam.dynamicisland/quick_note.txt"
+
+VISIBILITY_OPTIONS = [
+    ("always", "Always", "Keep visible even when windows overlap the top bar"),
+    ("smart", "Smart (Auto-Dodge)", "Dodge overlapping/maximized windows; peek on hover"),
+    ("minimal", "Minimal", "Compact time pill while idle; expands on hover or alert"),
+    ("hidden", "Hidden", "Stay hidden while idle; wake on media, alerts, or top-edge hover"),
+]
+
+SHAPE_OPTIONS = [
+    ("pill", "Floating Pill", "Rounded capsule floating below the top edge"),
+    ("notch", "Top Notch", "Flat top attached cleanly to the screen bezel"),
+    ("slim", "Slim Line", "Ultra-thin capsule line when idle; expands on hover"),
+]
+
+THEME_OPTIONS = [
+    ("pure_black", "Pure Black", "#050608", "#7fd1ff"),
+    ("ember_dark", "Ember Dark", "#140d0c", "#ff8a4c"),
+    ("vivid", "Vivid", "#110e24", "#c084fc"),
+    ("silver", "Silver", "#d8dee9", "#2563eb"),
+    ("modern", "Modern", "#0e1116", "#57e389"),
+    ("bento", "Bento", "#12151c", "#38bdf8"),
+    ("liquid_glass_lite", "Liquid Glass Lite", "#0a0f1a", "#7dd3fc"),
+]
+
+
+def plasma_eval(js: str) -> str:
+    r = subprocess.run(
+        ["qdbus6", "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", js],
+        capture_output=True, text=True, timeout=5,
+    )
+    return (r.stdout or "").strip() if r.returncode == 0 else ""
+
+
+def open_plasma_settings() -> None:
+    plasma_eval(
+        "desktops().forEach(function (d) {"
+        "  d.widgets().forEach(function (w) {"
+        "    if (w.type === 'org.eslam.dynamicisland') {"
+        "      w.currentConfigGroup = ['General'];"
+        "      w.writeConfig('openSettingsRequest', String(Date.now()));"
+        "    }"
+        "  });"
+        "});"
+    )
+
+
+def read_di_config() -> dict:
+    js = (
+        "var out = {islandVisibilityMode:'smart', islandShape:'pill', themePreset:'pure_black', greetingEnabled:true, hideWhenIdle:false};"
+        "desktops().forEach(function (d) {"
+        "  d.widgets().forEach(function (w) {"
+        "    if (w.type === 'org.eslam.dynamicisland') {"
+        "      w.currentConfigGroup = ['General'];"
+        "      out.islandVisibilityMode = w.readConfig('islandVisibilityMode', 'smart');"
+        "      out.islandShape = w.readConfig('islandShape', 'pill');"
+        "      out.themePreset = w.readConfig('themePreset', 'pure_black');"
+        "      var g = w.readConfig('greetingEnabled', 'true');"
+        "      out.greetingEnabled = (String(g) !== 'false');"
+        "      var h = w.readConfig('hideWhenIdle', 'false');"
+        "      out.hideWhenIdle = (String(h) === 'true');"
+        "    }"
+        "  });"
+        "});"
+        "print(JSON.stringify(out));"
+    )
+    raw = plasma_eval(js)
+    try:
+        return json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def write_di_config(updates: dict) -> None:
+    if "islandVisibilityMode" in updates:
+        updates["hideWhenIdle"] = (updates["islandVisibilityMode"] == "hidden")
+    lines = []
+    for k, v in updates.items():
+        if isinstance(v, bool):
+            js_val = "true" if v else "false"
+        else:
+            js_val = json.dumps(str(v))
+        lines.append(f"w.writeConfig({json.dumps(k)}, {js_val});")
+    body = " ".join(lines)
+    plasma_eval(
+        "desktops().forEach(function (d) {"
+        "  d.widgets().forEach(function (w) {"
+        "    if (w.type === 'org.eslam.dynamicisland') {"
+        "      w.currentConfigGroup = ['General'];"
+        f"     {body}"
+        "    }"
+        "  });"
+        "});"
+    )
+
+
+def run_gui() -> int:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gtk
+
+    swatch_css = "\n".join(
+        f".sw-{tid} {{ background-color: {bg_hex}; border: 2px solid {acc_hex}; }}"
+        for tid, _n, bg_hex, acc_hex in THEME_OPTIONS
+    )
+    css = """
+    window { background-color: #0e1116; color: #eef2f8; }
+    .swatch { border-radius: 10px; min-width: 24px; min-height: 24px; }
+    .theme-card { border-radius: 14px; padding: 10px 12px; border: 1px solid #232a34; background-color: #14181f; }
+    .theme-card.active { border: 2px solid #57e389; background-color: #18202c; }
+    """ + swatch_css
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css.encode("utf-8"))
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    class SettingsApp(Adw.Application):
+        def __init__(self) -> None:
+            super().__init__(application_id="org.eslam.dynamicisland.settings")
+            self.cfg = read_di_config()
+            self.theme_buttons: dict[str, Gtk.Button] = {}
+            self.toast_overlay: Adw.ToastOverlay | None = None
+
+        def notify(self, text: str) -> None:
+            if self.toast_overlay:
+                self.toast_overlay.add_toast(Adw.Toast.new(text))
+
+        def do_activate(self) -> None:
+            win = Adw.ApplicationWindow(application=self)
+            win.set_title("Dynamic Island Settings")
+            win.set_default_size(520, 650)
+
+            toolbar = Adw.ToolbarView()
+            header = Adw.HeaderBar()
+            toolbar.add_top_bar(header)
+
+            self.toast_overlay = Adw.ToastOverlay()
+            scroll = Gtk.ScrolledWindow(vexpand=True)
+            clamp = Adw.Clamp(maximum_size=500, margin_top=14, margin_bottom=24, margin_start=16, margin_end=16)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+
+            # 1. Shape & Visibility
+            grp_layout = Adw.PreferencesGroup(
+                title="Shape &amp; Visibility",
+                description="Changes apply live with zero blur shaders (nouveau-safe).",
+            )
+            vis_row = Adw.ComboRow(title="Visibility Mode")
+            vis_keys = [o[0] for o in VISIBILITY_OPTIONS]
+            vis_row.set_model(Gtk.StringList.new([o[1] for o in VISIBILITY_OPTIONS]))
+            cur_vis = str(self.cfg.get("islandVisibilityMode") or "smart")
+            vis_row.set_selected(vis_keys.index(cur_vis) if cur_vis in vis_keys else 1)
+            vis_row.set_subtitle(VISIBILITY_OPTIONS[vis_row.get_selected()][2])
+
+            def on_vis(r: Adw.ComboRow, _pspec) -> None:
+                idx = r.get_selected()
+                key, _lbl, desc = VISIBILITY_OPTIONS[idx]
+                r.set_subtitle(desc)
+                write_di_config({"islandVisibilityMode": key})
+                self.notify(f"Visibility: {_lbl}")
+
+            vis_row.connect("notify::selected", on_vis)
+            grp_layout.add(vis_row)
+
+            shp_row = Adw.ComboRow(title="Shape")
+            shp_keys = [o[0] for o in SHAPE_OPTIONS]
+            shp_row.set_model(Gtk.StringList.new([o[1] for o in SHAPE_OPTIONS]))
+            cur_shp = str(self.cfg.get("islandShape") or "pill")
+            shp_row.set_selected(shp_keys.index(cur_shp) if cur_shp in shp_keys else 0)
+            shp_row.set_subtitle(SHAPE_OPTIONS[shp_row.get_selected()][2])
+
+            def on_shp(r: Adw.ComboRow, _pspec) -> None:
+                idx = r.get_selected()
+                key, _lbl, desc = SHAPE_OPTIONS[idx]
+                r.set_subtitle(desc)
+                write_di_config({"islandShape": key})
+                self.notify(f"Shape: {_lbl}")
+
+            shp_row.connect("notify::selected", on_shp)
+            grp_layout.add(shp_row)
+            box.append(grp_layout)
+
+            # 2. Blur-Free Theme Pack
+            grp_theme = Adw.PreferencesGroup(
+                title="Theme Preset (Blur-Free)",
+                description="Flat RGBA surfaces + crisp 1px rims. Liquid Glass Lite adds a specular edge with zero FBO blur.",
+            )
+            grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
+            cur_theme = str(self.cfg.get("themePreset") or "pure_black")
+
+            def select_theme(tid: str, tname: str) -> None:
+                write_di_config({"themePreset": tid})
+                for k, b in self.theme_buttons.items():
+                    if k == tid:
+                        b.add_css_class("active")
+                    else:
+                        b.remove_css_class("active")
+                self.notify(f"Theme: {tname}")
+
+            for i, (tid, tname, bg_hex, acc_hex) in enumerate(THEME_OPTIONS):
+                btn = Gtk.Button()
+                btn.add_css_class("theme-card")
+                if tid == cur_theme:
+                    btn.add_css_class("active")
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                sw = Gtk.Box()
+                sw.add_css_class("swatch")
+                sw.add_css_class(f"sw-{tid}")
+                lbl = Gtk.Label(label=tname, xalign=0, hexpand=True)
+                row.append(sw)
+                row.append(lbl)
+                btn.set_child(row)
+                btn.connect("clicked", lambda _b, _id=tid, _n=tname: select_theme(_id, _n))
+                self.theme_buttons[tid] = btn
+                grid.attach(btn, i % 2, i // 2, 1, 1)
+
+            grp_theme.add(grid)
+            box.append(grp_theme)
+
+            # 3. Smart Greetings & Quick Notes
+            grp_extra = Adw.PreferencesGroup(title="Smart Greetings &amp; Quick Notes")
+            sw_greet = Adw.SwitchRow(
+                title="Smart Greetings",
+                subtitle="Time-of-day greeting for Moughit on startup / first expand of the day",
+            )
+            sw_greet.set_active(bool(self.cfg.get("greetingEnabled", True)))
+            sw_greet.connect(
+                "notify::active",
+                lambda r, _p: (
+                    write_di_config({"greetingEnabled": bool(r.get_active())}),
+                    self.notify("Smart Greetings enabled" if r.get_active() else "Smart Greetings disabled"),
+                ),
+            )
+            grp_extra.add(sw_greet)
+
+            note_row = Adw.ActionRow(
+                title="Quick Notes File",
+                subtitle=str(QUICK_NOTE_FILE),
+            )
+            btn_open_note = Gtk.Button(label="Open")
+            btn_open_note.set_valign(Gtk.Align.CENTER)
+            btn_open_note.connect(
+                "clicked",
+                lambda _b: (
+                    QUICK_NOTE_FILE.parent.mkdir(parents=True, exist_ok=True),
+                    QUICK_NOTE_FILE.touch(exist_ok=True),
+                    subprocess.Popen(["xdg-open", str(QUICK_NOTE_FILE)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+                ),
+            )
+            note_row.add_suffix(btn_open_note)
+            grp_extra.add(note_row)
+
+            # 4. Full Plasma widget settings shortcut
+            plasma_row = Adw.ActionRow(
+                title="More Dynamic Island Settings",
+                subtitle="Reminders, prayer times, weather, lyrics, timers, and language",
+            )
+            btn_plasma = Gtk.Button(label="Open Plasma Dialog…")
+            btn_plasma.set_valign(Gtk.Align.CENTER)
+            btn_plasma.add_css_class("suggested-action")
+            btn_plasma.connect("clicked", lambda _b: open_plasma_settings())
+            plasma_row.add_suffix(btn_plasma)
+            grp_extra.add(plasma_row)
+            box.append(grp_extra)
+
+            clamp.set_child(box)
+            scroll.set_child(clamp)
+            self.toast_overlay.set_child(scroll)
+            toolbar.set_content(self.toast_overlay)
+            win.set_content(toolbar)
+            win.present()
+
+    app = SettingsApp()
+    return app.run(None)
+
+
+if __name__ == "__main__":
+    if "--plasma" in sys.argv:
+        open_plasma_settings()
+        sys.exit(0)
+    sys.exit(run_gui())

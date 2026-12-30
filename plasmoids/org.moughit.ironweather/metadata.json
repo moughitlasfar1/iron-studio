@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "KPlugin": {
+        "Id": "org.moughit.ironweather",
+        "Name": "Iron Minimal Weather",
+        "Description": "Clean dark-obsidian weather card (Open-Meteo, 30m refresh)",
+        "Icon": "weather-clear",
+        "Category": "Environment and Weather",
+        "Version": "1.0",
+        "License": "GPL-3.0-or-later",
+        "Authors": [{ "Name": "Moughit" }]
+    }
+}

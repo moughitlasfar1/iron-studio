@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Iron Command Palette — Instant keyboard-first launcher (Super+Shift+I). Zero daemon."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+STUDIO_BIN = HOME / ".local/bin/iron-studio"
+PROFILES_DIR = HOME / ".config/iron-studio/profiles"
+ACTIVE_PROFILE_FILE = HOME / ".config/iron-studio/active-profile"
+ACTIVE_MODE_FILE = HOME / ".config/iron-studio/active-mode"
+BUILTIN_ORDER = ["smooth-dark", "midnight-glass", "coding-zen", "material-expressive"]
+
+
+def get_active_profile() -> str:
+    if ACTIVE_PROFILE_FILE.is_file():
+        return ACTIVE_PROFILE_FILE.read_text(encoding="utf-8").strip() or "smooth-dark"
+    return "smooth-dark"
+
+
+def get_active_mode() -> str:
+    if ACTIVE_MODE_FILE.is_file():
+        return ACTIVE_MODE_FILE.read_text(encoding="utf-8").strip() or "standard"
+    return "standard"
+
+
+def get_accent() -> str:
+    pid = get_active_profile()
+    p = PROFILES_DIR / f"{pid}.json"
+    if p.is_file():
+        try:
+            return json.loads(p.read_text(encoding="utf-8")).get("accent_color", "#57e389")
+        except Exception:
+            pass
+    return "#57e389"
+
+
+def load_actions() -> list[dict[str, Any]]:
+    active_p = get_active_profile()
+    active_m = get_active_mode()
+    items: list[dict[str, Any]] = []
+
+    # Profiles
+    by_id: dict[str, dict[str, Any]] = {}
+    if PROFILES_DIR.is_dir():
+        for fp in sorted(PROFILES_DIR.glob("*.json")):
+            try:
+                d = json.loads(fp.read_text(encoding="utf-8"))
+                by_id[d.get("id") or fp.stem] = d
+            except Exception:
+                continue
+    ordered: list[dict[str, Any]] = []
+    for bid in BUILTIN_ORDER:
+        if bid in by_id:
+            ordered.append(by_id.pop(bid))
+    for pid in sorted(by_id.keys()):
+        ordered.append(by_id[pid])
+
+    for prof in ordered:
+        pid = prof.get("id", "")
+        mark = "  ·  Active" if pid == active_p else ""
+        items.append({
+            "title": f"Profile: {prof.get('name', pid)}{mark}",
+            "sub": prof.get("tagline", "Switch full desktop profile"),
+            "accent": prof.get("accent_color", "#94e2d5"),
+            "tag": "PROFILE",
+            "cmd": ["profile", pid],
+        })
+
+    # Modes
+    for mid, mtitle, msub, mcol in (
+        ("zen", "Mode: Zen", "Coding Zen + Do Not Disturb ON", "#34d399"),
+        ("creator", "Mode: Creator", "Midnight Glass + Media & Dock ready", "#89b4fa"),
+        ("standard", "Mode: Standard", "Smooth Dark + Notifications ON", "#57e389"),
+    ):
+        mark = "  ·  Active" if mid == active_m else ""
+        items.append({
+            "title": f"{mtitle}{mark}",
+            "sub": msub,
+            "accent": mcol,
+            "tag": "MODE",
+            "cmd": ["mode", mid],
+        })
+
+    # Actions
+    items.append({
+        "title": "Sync Colors to Wallpaper (matugen)",
+        "sub": "Extract dark tonal palette from active wallpaper",
+        "accent": "#e8b49a",
+        "tag": "COLOR",
+        "cmd": ["sync"],
+    })
+    items.append({
+        "title": "Open Iron Studio",
+        "sub": "Full profile switcher, dock, top bar & safety backups",
+        "accent": get_accent(),
+        "tag": "APP",
+        "cmd": ["studio"],
+    })
+    return items
+
+
+def run_action(cmd: list[str]) -> None:
+    kind = cmd[0]
+    prev_p = get_active_profile()
+    prev_m = get_active_mode()
+    if kind == "studio":
+        subprocess.Popen(["systemd-run", "--user", "--scope", "python3", str(STUDIO_BIN)])
+    elif kind == "profile":
+        pid = cmd[1]
+        shell_cmd = (
+            f"python3 {STUDIO_BIN} --apply-profile {pid} && "
+            f"python3 {STUDIO_BIN} --confirm-revert {prev_p} --prev-mode {prev_m} --seconds 10"
+        )
+        subprocess.Popen(["systemd-run", "--user", "--scope", "bash", "-c", shell_cmd])
+    elif kind == "mode":
+        mid = cmd[1]
+        shell_cmd = (
+            f"python3 {STUDIO_BIN} --apply-mode {mid} && "
+            f"python3 {STUDIO_BIN} --confirm-revert {prev_p} --prev-mode {prev_m} --seconds 10"
+        )
+        subprocess.Popen(["systemd-run", "--user", "--scope", "bash", "-c", shell_cmd])
+    elif kind == "sync":
+        subprocess.Popen(["systemd-run", "--user", "--scope", "python3", str(STUDIO_BIN), "--sync-wallpaper"])
+
+
+def main() -> int:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, GLib, Gtk
+
+    GLib.set_prgname("org.moughit.ironpalette")
+    GLib.set_application_name("Iron Command Palette")
+    accent = get_accent()
+
+    css = f"""
+    * {{ text-shadow: none; }}
+    window, .background {{
+        background-color: #0b0d12;
+        color: #cdd6f4;
+    }}
+    .palette-frame {{
+        background-color: #0e1017;
+        border: 1.5px solid {accent};
+        border-radius: 18px;
+        padding: 12px;
+    }}
+    .palette-entry {{
+        background-color: #151821;
+        border: 1px solid rgba(205, 214, 244, 0.12);
+        border-radius: 12px;
+        padding: 8px 12px;
+        font-size: 14px;
+        color: #cdd6f4;
+    }}
+    list, listview {{
+        background-color: transparent;
+    }}
+    row.palette-row {{
+        border-radius: 10px;
+        padding: 7px 10px;
+        margin: 2px 0;
+    }}
+    row.palette-row:selected {{
+        background-color: rgba(205, 214, 244, 0.10);
+        border-left: 3px solid {accent};
+    }}
+    .pal-sub {{ color: #8c95b0; font-size: 11px; }}
+    .pal-tag {{
+        background-color: rgba(205, 214, 244, 0.08);
+        color: #aab3ce;
+        font-size: 10px;
+        font-weight: 700;
+        border-radius: 6px;
+        padding: 2px 6px;
+    }}
+    """
+
+    class PaletteApp(Adw.Application):
+        def __init__(self) -> None:
+            super().__init__(application_id="org.moughit.ironpalette")
+            self.all_items = load_actions()
+            self.filtered: list[dict[str, Any]] = list(self.all_items)
+            self.listbox: Gtk.ListBox | None = None
+            self.entry: Gtk.Entry | None = None
+
+        def do_startup(self) -> None:
+            Adw.Application.do_startup(self)
+            Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+            Gtk.Window.set_default_icon_name("iron-studio")
+            cp = Gtk.CssProvider()
+            cp.load_from_data(css.encode("utf-8"))
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), cp, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        def do_activate(self) -> None:
+            win = Adw.ApplicationWindow(application=self, title="Iron Command Palette")
+            win.set_default_size(560, 470)
+            win.set_resizable(False)
+            win.set_decorated(False)
+            win.set_icon_name("iron-studio")
+
+            frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            frame.add_css_class("palette-frame")
+            win.set_content(frame)
+
+            entry = Gtk.Entry(placeholder_text="Type a profile, mode, or action…  (Esc to close)")
+            entry.add_css_class("palette-entry")
+            entry.connect("changed", self._on_filter)
+            entry.connect("activate", lambda *_: self._activate_selected())
+            self.entry = entry
+            frame.append(entry)
+
+            sw = Gtk.ScrolledWindow(vexpand=True)
+            sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            lb = Gtk.ListBox()
+            lb.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            lb.connect("row-activated", lambda _l, r: self._activate_row(r))
+            self.listbox = lb
+            sw.set_child(lb)
+            frame.append(sw)
+
+            hint = Gtk.Label(label="↑/↓ navigate  ·  Enter run (10s auto-revert on profile/mode)  ·  Esc close", xalign=0)
+            hint.add_css_class("pal-sub")
+            frame.append(hint)
+
+            kc = Gtk.EventControllerKey()
+            kc.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            kc.connect("key-pressed", self._on_key)
+            win.add_controller(kc)
+
+            self._populate()
+            win.present()
+            entry.grab_focus()
+
+        def _populate(self) -> None:
+            if not self.listbox:
+                return
+            child = self.listbox.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self.listbox.remove(child)
+                child = nxt
+            for it in self.filtered:
+                row = Gtk.ListBoxRow()
+                row.add_css_class("palette-row")
+                hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                dot = Gtk.Label()
+                dot.set_markup(f'<span foreground="{it["accent"]}" size="large">●</span>')
+                hb.append(dot)
+                vc = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+                t = Gtk.Label(label=it["title"], xalign=0)
+                t.add_css_class("heading")
+                s = Gtk.Label(label=it["sub"], xalign=0)
+                s.add_css_class("pal-sub")
+                vc.append(t)
+                vc.append(s)
+                hb.append(vc)
+                tg = Gtk.Label(label=it["tag"])
+                tg.add_css_class("pal-tag")
+                tg.set_valign(Gtk.Align.CENTER)
+                hb.append(tg)
+                row.set_child(hb)
+                self.listbox.append(row)
+            first = self.listbox.get_row_at_index(0)
+            if first:
+                self.listbox.select_row(first)
+
+        def _on_filter(self, entry: Gtk.Entry) -> None:
+            q = entry.get_text().strip().lower()
+            if not q:
+                self.filtered = list(self.all_items)
+            else:
+                self.filtered = [
+                    it for it in self.all_items
+                    if q in it["title"].lower() or q in it["sub"].lower() or q in it["tag"].lower()
+                ]
+            self._populate()
+
+        def _on_key(self, _ctrl: Any, keyval: int, _keycode: int, _state: Any) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                self.quit()
+                return True
+            if keyval in (Gdk.KEY_Down, Gdk.KEY_Up) and self.listbox and self.filtered:
+                cur = self.listbox.get_selected_row()
+                idx = cur.get_index() if cur else -1
+                nxt = min(len(self.filtered) - 1, idx + 1) if keyval == Gdk.KEY_Down else max(0, idx - 1)
+                row = self.listbox.get_row_at_index(nxt)
+                if row:
+                    self.listbox.select_row(row)
+                    row.grab_focus()
+                    if self.entry:
+                        self.entry.grab_focus_without_selecting()
+                return True
+            if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                self._activate_selected()
+                return True
+            return False
+
+        def _activate_selected(self) -> None:
+            if not self.listbox:
+                return
+            row = self.listbox.get_selected_row()
+            if row:
+                self._activate_row(row)
+
+        def _activate_row(self, row: Gtk.ListBoxRow) -> None:
+            idx = row.get_index()
+            if 0 <= idx < len(self.filtered):
+                cmd = self.filtered[idx]["cmd"]
+                run_action(cmd)
+            self.quit()
+
+    return PaletteApp().run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

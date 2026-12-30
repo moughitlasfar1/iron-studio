@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Iron Weather
+Comment=LunariaOS-style multi-city weather view powered by Open-Meteo
+Icon=weather-few-clouds
+Exec=@LOCAL_BIN@/iron-weather-app
+Terminal=false
+StartupWMClass=org.moughit.ironweather
+Categories=Utility;
+Keywords=weather;forecast;open-meteo;iron;kenitra;rabat;casablanca;
