@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "pkg=iron-studio-${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate scripts
+        run: |
+          bash -n install.sh
+          python3 -m py_compile \
+            bin/iron-studio \
+            bin/iron-weather-app \
+            bin/iron-palette \
+            bin/dynamic-island-settings \
+            bin/spotlight-doc-search
+          find . -type d -name "__pycache__" -exec rm -rf {} +
+
+      - name: Build release bundles
+        run: |
+          PKG="${{ steps.meta.outputs.pkg }}"
+          rm -rf dist stage
+          mkdir -p dist "stage/${PKG}"
+          cp -a bin applications icons look-and-feel plasmoids install.sh README.md LICENSE "stage/${PKG}/"
+          chmod +x "stage/${PKG}/install.sh" "stage/${PKG}"/bin/*
+          tar -C stage -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd stage && zip -qr "../dist/${PKG}.zip" "${PKG}")
+          (cd dist && sha256sum "${PKG}.tar.gz" "${PKG}.zip" > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          PKG="${{ steps.meta.outputs.pkg }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/${PKG}.tar.gz" \
+              "dist/${PKG}.zip" \
+              "dist/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "dist/${PKG}.tar.gz" \
+              "dist/${PKG}.zip" \
+              "dist/SHA256SUMS.txt" \
+              --title "Iron Studio ${TAG}" \
+              --generate-notes
+          fi

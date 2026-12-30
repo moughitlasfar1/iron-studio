@@ -6,6 +6,7 @@ import org.kde.plasma.core as PlasmaCore
 import org.kde.kirigami as Kirigami
 import org.kde.plasma.private.kicker as Kicker
 import org.kde.plasma.private.sessions as Sessions
+import org.kde.plasma.plasma5support as Plasma5Support
 
 PlasmoidItem {
     id: root
@@ -46,10 +47,84 @@ PlasmoidItem {
     property var activeEntries: []
     property int favVersion: 0
     property int runnerVersion: 0
+    property bool docSearching: false
+    property int docSearchSeq: 0
+    property bool docSectionCollapsed: false
+    property var _docReqMap: ({})
 
     readonly property var runnerMatches: {
         const _v = root.runnerVersion;
         return (runnerModel.count > 0) ? runnerModel.modelForRow(0) : null;
+    }
+
+    function isDocExplicitQuery(raw) {
+        return /^doc(?:\s+|$)/i.test(String(raw || "").trim());
+    }
+
+    function extractDocQuery(raw) {
+        const s = String(raw || "").trim();
+        const m = s.match(/^doc(?:\s+(.*))?$/i);
+        if (m) {
+            return String(m[1] || "").trim();
+        }
+        return s;
+    }
+
+    function isLikelyMathQuery(q) {
+        const s = String(q || "").trim();
+        return s.length > 0 && /^[0-9+\-*/().,^\s=%]+$/.test(s);
+    }
+
+    function utf8ToHex(str) {
+        const s = String(str || "");
+        const encoded = unescape(encodeURIComponent(s));
+        let out = "";
+        for (let i = 0; i < encoded.length; i++) {
+            const code = encoded.charCodeAt(i);
+            out += (code < 16 ? "0" : "") + code.toString(16);
+        }
+        return out;
+    }
+
+    function shortDocPath(p) {
+        const s = String(p || "");
+        return s.replace(/^\/home\/[^\/]+/, "~");
+    }
+
+    function clearDocResults() {
+        root.docSearchSeq += 1;
+        root.docSearching = false;
+        docDebounceTimer.stop();
+        docResultsModel.clear();
+    }
+
+    function scheduleDocSearch(rawQuery) {
+        const q = String(rawQuery || "").trim();
+        const explicitDoc = root.isDocExplicitQuery(q);
+        const docQ = root.extractDocQuery(q);
+
+        docDebounceTimer.stop();
+        root.docSearchSeq += 1;
+
+        if (q.length === 0 || (explicitDoc && docQ.length < 2) || (!explicitDoc && (docQ.length < 3 || root.isLikelyMathQuery(docQ)))) {
+            root.docSearching = false;
+            docResultsModel.clear();
+            return;
+        }
+        root.docSearching = true;
+        docDebounceTimer.targetQuery = docQ;
+        docDebounceTimer.targetSeq = root.docSearchSeq;
+        docDebounceTimer.restart();
+    }
+
+    function openDocumentPath(filePath) {
+        const p = String(filePath || "").trim();
+        if (p.length === 0) {
+            return;
+        }
+        const hex = root.utf8ToHex(p);
+        fileOpenExec.connectSource('"$HOME/.local/bin/spotlight-doc-search" --open-hex ' + hex);
+        root.closeLauncher();
     }
 
     function toggleDefaultSpotlightMode() {
@@ -141,6 +216,7 @@ PlasmoidItem {
             root.dashWin.hideContextMenu();
             root.dashWin.visible = false;
         }
+        root.clearDocResults();
         root.searchQuery = "";
         runnerModel.clear();
     }
@@ -249,10 +325,87 @@ PlasmoidItem {
             "krunner_sessions",
             "krunner_powerdevil"
         ]
-        query: root.searchQuery.trim()
+        query: root.isDocExplicitQuery(root.searchQuery) ? "" : root.searchQuery.trim()
         onCountChanged: root.runnerVersion += 1
         onResultsPresentChanged: root.runnerVersion += 1
         onQueryFinished: root.runnerVersion += 1
+    }
+
+    ListModel {
+        id: docResultsModel
+    }
+
+    Timer {
+        id: docDebounceTimer
+        interval: 260
+        repeat: false
+        property string targetQuery: ""
+        property int targetSeq: 0
+        onTriggered: {
+            if (targetSeq !== root.docSearchSeq) {
+                return;
+            }
+            const hex = root.utf8ToHex(targetQuery);
+            const cmd = '"$HOME/.local/bin/spotlight-doc-search" --limit 10 --timeout 2.0 --req ' + targetSeq + ' --hex ' + hex;
+            const map = root._docReqMap;
+            map[cmd] = targetSeq;
+            root._docReqMap = map;
+            docSearchExec.connectSource(cmd);
+        }
+    }
+
+    Plasma5Support.DataSource {
+        id: docSearchExec
+        engine: "executable"
+        onNewData: function(sourceName, data) {
+            const reqSeq = root._docReqMap[sourceName];
+            delete root._docReqMap[sourceName];
+            disconnectSource(sourceName);
+
+            if (reqSeq !== root.docSearchSeq) {
+                return;
+            }
+            root.docSearching = false;
+            docResultsModel.clear();
+
+            const raw = String((data && data.stdout) ? data.stdout : "").trim();
+            if (raw.length === 0) {
+                return;
+            }
+            try {
+                const parsed = JSON.parse(raw);
+                if (!Array.isArray(parsed)) {
+                    return;
+                }
+                for (let i = 0; i < parsed.length && i < 12; i++) {
+                    const it = parsed[i];
+                    if (!it || !it.path) {
+                        continue;
+                    }
+                    docResultsModel.append({
+                        title: String(it.title || ""),
+                        filePath: String(it.path || ""),
+                        shortPath: root.shortDocPath(it.path),
+                        snippet: String(it.snippet || ""),
+                        matchType: String(it.matchType || "text")
+                    });
+                }
+                if (root.dashWin && docResultsModel.count > 0 && (root.isDocExplicitQuery(root.searchQuery) || !root.dashWin.hasAnyAppResults)) {
+                    root.dashWin.activeSection = "docs";
+                    root.dashWin.resetDocSelection();
+                }
+            } catch (e) {
+                // Ignore malformed helper output gracefully
+            }
+        }
+    }
+
+    Plasma5Support.DataSource {
+        id: fileOpenExec
+        engine: "executable"
+        onNewData: function(sourceName, data) {
+            disconnectSource(sourceName);
+        }
     }
 
     Sessions.SessionManagement {
@@ -576,7 +729,10 @@ PlasmoidItem {
         root.selectTab(tabs[idx].id);
     }
 
-    onSearchQueryChanged: root.applyFilter()
+    onSearchQueryChanged: {
+        root.applyFilter();
+        root.scheduleDocSearch(root.searchQuery);
+    }
 
     Component {
         id: dashWinComponent
@@ -587,30 +743,46 @@ PlasmoidItem {
             backgroundColor: Qt.rgba(6 / 255, 8 / 255, 12 / 255, 0.56)
 
             property bool expandedToGrid: !root.defaultSpotlightMode
+            property string activeSection: "apps"
 
             readonly property bool hasQuery: root.searchQuery.trim().length > 0
+            readonly property bool explicitDocMode: root.isDocExplicitQuery(root.searchQuery)
             readonly property bool isSpotlightCompact: !expandedToGrid && !hasQuery
             readonly property bool isSpotlightSearch: !expandedToGrid && hasQuery
-            readonly property bool hasRunnerResults: Boolean(root.runnerMatches && root.runnerMatches.count > 0)
-            readonly property int spotlightRowCount: hasRunnerResults ? Math.min(8, root.runnerMatches.count) : Math.min(8, displayModel.count)
-            readonly property int resultsBodyHeight: spotlightRowCount > 0 ? (spotlightRowCount * 54) : 76
+            readonly property bool hasRunnerResults: !explicitDocMode && Boolean(root.runnerMatches && root.runnerMatches.count > 0)
+            readonly property bool hasAnyAppResults: !explicitDocMode && (hasRunnerResults || displayModel.count > 0)
+            readonly property bool showDocsSection: isSpotlightSearch && (explicitDocMode || root.docSearching || docResultsModel.count > 0)
+            readonly property bool docsExpanded: explicitDocMode || !root.docSectionCollapsed
+            readonly property int appRowCount: explicitDocMode ? 0 : (hasRunnerResults ? Math.min(6, root.runnerMatches.count) : Math.min(6, displayModel.count))
+            readonly property int docRowCount: (showDocsSection && docsExpanded) ? Math.min(explicitDocMode ? 8 : 5, docResultsModel.count) : 0
+            readonly property int appBlockHeight: explicitDocMode ? 0 : (appRowCount > 0 ? (appRowCount * 54) : (showDocsSection ? 0 : 72))
+            readonly property int docHeaderHeight: showDocsSection ? 32 : 0
+            readonly property int docListHeight: (showDocsSection && docsExpanded)
+                ? (docRowCount > 0 ? (docRowCount * 54) : (explicitDocMode ? 64 : 0))
+                : 0
+            readonly property int resultsBodyHeight: Math.max(68, appBlockHeight + docHeaderHeight + docListHeight + ((showDocsSection && appBlockHeight > 0) ? 10 : 0))
 
             onVisibleChanged: {
                 if (!visible) {
                     ctxMenu.visible = false;
+                    root.clearDocResults();
                     searchField.text = "";
                     root.searchQuery = "";
                     runnerModel.clear();
+                    activeSection = "apps";
                 }
             }
 
             function prepareOpen() {
                 ctxMenu.visible = false;
+                root.clearDocResults();
                 root.searchQuery = "";
                 searchField.text = "";
                 runnerModel.clear();
                 expandedToGrid = !root.defaultSpotlightMode;
+                activeSection = "apps";
                 spotlightList.currentIndex = 0;
+                docList.currentIndex = 0;
                 root.rebuildCatalog();
                 root.activeTab = (root.getFavoritesList().length > 0) ? "favorites" : "all";
                 root.applyFilter();
@@ -619,6 +791,11 @@ PlasmoidItem {
 
             function hideContextMenu() {
                 ctxMenu.visible = false;
+            }
+
+            function resetDocSelection() {
+                docList.currentIndex = (docList.count > 0) ? 0 : -1;
+                docList.contentY = 0;
             }
 
             function resetGridScroll() {
@@ -669,7 +846,7 @@ PlasmoidItem {
                     y: launcherWin.expandedToGrid
                         ? Math.round((parent.height - height) / 2)
                         : (launcherWin.hasQuery
-                            ? Math.round(Math.max(52, parent.height * 0.16))
+                            ? Math.round(Math.max(44, parent.height * 0.14))
                             : Math.round(parent.height * 0.24))
                     width: launcherWin.expandedToGrid
                         ? Math.min(900, Math.max(620, parent.width - 72))
@@ -678,7 +855,7 @@ PlasmoidItem {
                         ? Math.min(600, Math.max(440, parent.height - 96))
                         : (launcherWin.isSpotlightCompact
                             ? 76
-                            : Math.min(520, 128 + launcherWin.resultsBodyHeight))
+                            : Math.min(Math.min(580, parent.height - 88), 124 + launcherWin.resultsBodyHeight))
                     radius: launcherWin.isSpotlightCompact ? 28 : 24
                     color: Qt.rgba(14 / 255, 17 / 255, 22 / 255, 0.98)
                     border.width: 1
@@ -756,7 +933,7 @@ PlasmoidItem {
                                     Layout.fillHeight: true
                                     background: Item {}
                                     verticalAlignment: TextInput.AlignVCenter
-                                    placeholderText: "Search apps, calculate (12*45), or run commands…"
+                                    placeholderText: "Search apps, docs (doc …), calculate (12*45)…"
                                     placeholderTextColor: root.textMuted
                                     color: root.textPrimary
                                     font.pixelSize: 14
@@ -769,6 +946,7 @@ PlasmoidItem {
                                         ctxMenu.visible = false;
                                         root.searchQuery = text;
                                         spotlightList.currentIndex = 0;
+                                        launcherWin.activeSection = root.isDocExplicitQuery(text) ? "docs" : "apps";
                                     }
 
                                     Keys.onReturnPressed: {
@@ -777,6 +955,13 @@ PlasmoidItem {
                                             return;
                                         }
                                         if (launcherWin.isSpotlightSearch) {
+                                            if (launcherWin.activeSection === "docs" || launcherWin.explicitDocMode || !launcherWin.hasAnyAppResults) {
+                                                const dIdx = docList.currentIndex >= 0 ? docList.currentIndex : 0;
+                                                if (dIdx >= 0 && dIdx < docResultsModel.count) {
+                                                    root.openDocumentPath(docResultsModel.get(dIdx).filePath);
+                                                    return;
+                                                }
+                                            }
                                             if (launcherWin.hasRunnerResults) {
                                                 root.launchRunnerMatch(spotlightList.currentIndex >= 0 ? spotlightList.currentIndex : 0);
                                             } else {
@@ -794,6 +979,13 @@ PlasmoidItem {
                                             return;
                                         }
                                         if (launcherWin.isSpotlightSearch) {
+                                            if (launcherWin.activeSection === "docs" || launcherWin.explicitDocMode || !launcherWin.hasAnyAppResults) {
+                                                const dIdx = docList.currentIndex >= 0 ? docList.currentIndex : 0;
+                                                if (dIdx >= 0 && dIdx < docResultsModel.count) {
+                                                    root.openDocumentPath(docResultsModel.get(dIdx).filePath);
+                                                    return;
+                                                }
+                                            }
                                             if (launcherWin.hasRunnerResults) {
                                                 root.launchRunnerMatch(spotlightList.currentIndex >= 0 ? spotlightList.currentIndex : 0);
                                             } else {
@@ -810,8 +1002,10 @@ PlasmoidItem {
                                         if (ctxMenu.visible) {
                                             ctxMenu.visible = false;
                                         } else if (text.length > 0) {
+                                            root.clearDocResults();
                                             text = "";
                                             root.searchQuery = "";
+                                            launcherWin.activeSection = "apps";
                                         } else {
                                             launcherWin.visible = false;
                                         }
@@ -819,10 +1013,24 @@ PlasmoidItem {
 
                                     Keys.onDownPressed: {
                                         if (launcherWin.isSpotlightSearch) {
-                                            if (spotlightList.count === 0) return;
-                                            const next = Math.min(spotlightList.count - 1, spotlightList.currentIndex + 1);
-                                            spotlightList.currentIndex = next;
-                                            spotlightList.positionViewAtIndex(next, ListView.Contain);
+                                            const docsAvail = launcherWin.showDocsSection && launcherWin.docsExpanded && docList.count > 0;
+                                            if (launcherWin.activeSection === "apps" && !launcherWin.explicitDocMode && spotlightList.count > 0) {
+                                                if (spotlightList.currentIndex < spotlightList.count - 1) {
+                                                    spotlightList.currentIndex += 1;
+                                                    spotlightList.positionViewAtIndex(spotlightList.currentIndex, ListView.Contain);
+                                                } else if (docsAvail) {
+                                                    launcherWin.activeSection = "docs";
+                                                    docList.currentIndex = 0;
+                                                    docList.positionViewAtIndex(0, ListView.Contain);
+                                                }
+                                                return;
+                                            }
+                                            if (docsAvail) {
+                                                launcherWin.activeSection = "docs";
+                                                const nextD = docList.currentIndex < 0 ? 0 : Math.min(docList.count - 1, docList.currentIndex + 1);
+                                                docList.currentIndex = nextD;
+                                                docList.positionViewAtIndex(nextD, ListView.Contain);
+                                            }
                                             return;
                                         }
                                         if (appGrid.count === 0) return;
@@ -834,10 +1042,22 @@ PlasmoidItem {
 
                                     Keys.onUpPressed: {
                                         if (launcherWin.isSpotlightSearch) {
-                                            if (spotlightList.count === 0) return;
-                                            const prev = Math.max(0, spotlightList.currentIndex - 1);
-                                            spotlightList.currentIndex = prev;
-                                            spotlightList.positionViewAtIndex(prev, ListView.Contain);
+                                            if (launcherWin.activeSection === "docs" && docList.count > 0) {
+                                                if (docList.currentIndex > 0) {
+                                                    docList.currentIndex -= 1;
+                                                    docList.positionViewAtIndex(docList.currentIndex, ListView.Contain);
+                                                } else if (!launcherWin.explicitDocMode && spotlightList.count > 0) {
+                                                    launcherWin.activeSection = "apps";
+                                                    spotlightList.currentIndex = spotlightList.count - 1;
+                                                    spotlightList.positionViewAtIndex(spotlightList.currentIndex, ListView.Contain);
+                                                }
+                                                return;
+                                            }
+                                            if (!launcherWin.explicitDocMode && spotlightList.count > 0) {
+                                                const prev = Math.max(0, spotlightList.currentIndex - 1);
+                                                spotlightList.currentIndex = prev;
+                                                spotlightList.positionViewAtIndex(prev, ListView.Contain);
+                                            }
                                             return;
                                         }
                                         if (appGrid.count === 0) return;
@@ -1011,12 +1231,14 @@ PlasmoidItem {
 
                                 ListView {
                                     id: spotlightList
+                                    visible: !launcherWin.explicitDocMode && (count > 0 || !launcherWin.showDocsSection)
                                     Layout.fillWidth: true
-                                    Layout.fillHeight: true
+                                    Layout.fillHeight: !launcherWin.showDocsSection || !launcherWin.docsExpanded || docResultsModel.count === 0
+                                    Layout.preferredHeight: Math.min(launcherWin.showDocsSection ? 220 : 420, Math.max(0, launcherWin.appBlockHeight))
                                     clip: true
                                     boundsBehavior: Flickable.StopAtBounds
                                     spacing: 4
-                                    model: launcherWin.hasRunnerResults ? root.runnerMatches : displayModel
+                                    model: launcherWin.explicitDocMode ? null : (launcherWin.hasRunnerResults ? root.runnerMatches : displayModel)
 
                                     QQC2.ScrollBar.vertical: QQC2.ScrollBar {
                                         policy: QQC2.ScrollBar.AsNeeded
@@ -1035,7 +1257,7 @@ PlasmoidItem {
                                         required property var model
 
                                         readonly property bool isRunner: launcherWin.hasRunnerResults
-                                        readonly property bool isCur: spotlightList.currentIndex === index
+                                        readonly property bool isCur: launcherWin.activeSection === "apps" && spotlightList.currentIndex === index
                                         readonly property string rTitle: String(model.display || model.name || "")
                                         readonly property string rSub: String(model.subtext || model.description || "")
                                         readonly property string rCat: String(model.category || "")
@@ -1128,7 +1350,10 @@ PlasmoidItem {
                                             anchors.fill: parent
                                             hoverEnabled: true
                                             cursorShape: Qt.PointingHandCursor
-                                            onEntered: spotlightList.currentIndex = resRow.index
+                                            onEntered: {
+                                                launcherWin.activeSection = "apps";
+                                                spotlightList.currentIndex = resRow.index;
+                                            }
                                             onClicked: {
                                                 if (resRow.isRunner) {
                                                     root.launchRunnerMatch(resRow.index);
@@ -1142,12 +1367,243 @@ PlasmoidItem {
 
                                 Text {
                                     Layout.alignment: Qt.AlignHCenter
-                                    Layout.topMargin: 18
-                                    Layout.bottomMargin: 18
-                                    visible: spotlightList.count === 0
+                                    Layout.topMargin: 16
+                                    Layout.bottomMargin: 16
+                                    visible: !launcherWin.explicitDocMode && spotlightList.count === 0 && !launcherWin.showDocsSection
                                     text: runnerModel.querying ? "Searching…" : "No matching apps, calculations, or commands"
                                     color: root.textSecondary
                                     font.pixelSize: 13
+                                }
+
+                                // Collapsible Baloo-Free Documents Section (rga/rg/docx/odt)
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 1
+                                    visible: launcherWin.showDocsSection && !launcherWin.explicitDocMode && spotlightList.count > 0
+                                    color: root.borderSubtle
+                                }
+
+                                Rectangle {
+                                    id: docSectionHeader
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 28
+                                    visible: launcherWin.showDocsSection
+                                    radius: 9
+                                    color: docHdrArea.containsMouse ? "#191F29" : "transparent"
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 8
+                                        anchors.rightMargin: 8
+                                        spacing: 7
+
+                                        Kirigami.Icon {
+                                            Layout.preferredWidth: 14
+                                            Layout.preferredHeight: 14
+                                            source: "text-x-generic-symbolic"
+                                            isMask: true
+                                            color: launcherWin.activeSection === "docs" ? root.accentColor : root.textSecondary
+                                        }
+
+                                        Text {
+                                            text: "DOCUMENTS"
+                                            color: root.textSecondary
+                                            font.pixelSize: 10
+                                            font.weight: Font.Bold
+                                            font.letterSpacing: 1.0
+                                        }
+
+                                        Rectangle {
+                                            radius: 7
+                                            color: "#1B212C"
+                                            border.width: 1
+                                            border.color: root.borderSubtle
+                                            Layout.preferredHeight: 18
+                                            Layout.preferredWidth: docCountLbl.implicitWidth + 10
+
+                                            Text {
+                                                id: docCountLbl
+                                                anchors.centerIn: parent
+                                                text: root.docSearching ? "…" : String(docResultsModel.count)
+                                                color: root.docSearching ? root.accentColor : root.textSecondary
+                                                font.pixelSize: 10
+                                                font.weight: Font.DemiBold
+                                            }
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: root.docSearching
+                                                ? "Searching ~/Documents, Desktop, Downloads…"
+                                                : (launcherWin.explicitDocMode ? "Document content search (Baloo-free)" : "")
+                                            color: root.textMuted
+                                            font.pixelSize: 10
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            visible: !launcherWin.explicitDocMode
+                                            text: launcherWin.docsExpanded ? "\u25be" : "\u25b8"
+                                            color: root.textSecondary
+                                            font.pixelSize: 11
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: docHdrArea
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: launcherWin.explicitDocMode ? Qt.ArrowCursor : Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (!launcherWin.explicitDocMode) {
+                                                root.docSectionCollapsed = !root.docSectionCollapsed;
+                                                launcherWin.focusSearch();
+                                            }
+                                        }
+                                    }
+                                }
+
+                                ListView {
+                                    id: docList
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: launcherWin.explicitDocMode && count > 0
+                                    Layout.preferredHeight: launcherWin.docListHeight
+                                    visible: launcherWin.showDocsSection && launcherWin.docsExpanded && count > 0
+                                    clip: true
+                                    boundsBehavior: Flickable.StopAtBounds
+                                    spacing: 4
+                                    model: docResultsModel
+
+                                    QQC2.ScrollBar.vertical: QQC2.ScrollBar {
+                                        policy: QQC2.ScrollBar.AsNeeded
+                                        width: 4
+                                        contentItem: Rectangle {
+                                            implicitWidth: 4
+                                            radius: 2
+                                            color: "#2C3542"
+                                        }
+                                        background: Item {}
+                                    }
+
+                                    delegate: Rectangle {
+                                        id: docRow
+                                        required property int index
+                                        required property string title
+                                        required property string filePath
+                                        required property string shortPath
+                                        required property string snippet
+                                        required property string matchType
+
+                                        readonly property bool isCur: launcherWin.activeSection === "docs" && docList.currentIndex === index
+                                        readonly property string typeBadge: matchType === "pdf" ? "PDF" : (matchType === "doc" ? "DOC" : "TXT")
+                                        readonly property string typeIcon: matchType === "pdf"
+                                            ? "application-pdf"
+                                            : (matchType === "doc" ? "x-office-document" : "text-x-generic")
+
+                                        width: docList.width
+                                        height: 50
+                                        radius: 14
+                                        color: isCur
+                                            ? Qt.alpha(root.accentColor, 0.16)
+                                            : (docArea.containsMouse ? "#191F29" : "transparent")
+                                        border.width: 1
+                                        border.color: isCur
+                                            ? Qt.alpha(root.accentColor, 0.50)
+                                            : "transparent"
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 12
+                                            anchors.rightMargin: 12
+                                            spacing: 12
+
+                                            Kirigami.Icon {
+                                                Layout.preferredWidth: 26
+                                                Layout.preferredHeight: 26
+                                                source: docRow.typeIcon
+                                                smooth: true
+                                            }
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 1
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: docRow.title
+                                                    color: root.textPrimary
+                                                    font.pixelSize: 13
+                                                    font.weight: docRow.isCur ? Font.DemiBold : Font.Medium
+                                                    elide: Text.ElideRight
+                                                }
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: docRow.snippet.length > 0
+                                                        ? (docRow.shortPath + "  ·  " + docRow.snippet)
+                                                        : docRow.shortPath
+                                                    color: root.textSecondary
+                                                    font.pixelSize: 11
+                                                    elide: Text.ElideRight
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                radius: 8
+                                                color: "#1B212C"
+                                                border.width: 1
+                                                border.color: root.borderSubtle
+                                                Layout.preferredHeight: 22
+                                                Layout.preferredWidth: docBadgeLbl.implicitWidth + 12
+
+                                                Text {
+                                                    id: docBadgeLbl
+                                                    anchors.centerIn: parent
+                                                    text: docRow.typeBadge
+                                                    color: docRow.matchType === "pdf"
+                                                        ? "#F38BA8"
+                                                        : (docRow.matchType === "doc" ? "#89B4FA" : root.textSecondary)
+                                                    font.pixelSize: 10
+                                                    font.weight: Font.DemiBold
+                                                }
+                                            }
+
+                                            Text {
+                                                visible: docRow.isCur
+                                                text: "\u21b5"
+                                                color: root.accentColor
+                                                font.pixelSize: 13
+                                                font.weight: Font.Bold
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            id: docArea
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onEntered: {
+                                                launcherWin.activeSection = "docs";
+                                                docList.currentIndex = docRow.index;
+                                            }
+                                            onClicked: root.openDocumentPath(docRow.filePath)
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    Layout.topMargin: 12
+                                    Layout.bottomMargin: 12
+                                    visible: launcherWin.explicitDocMode && launcherWin.docsExpanded && docList.count === 0
+                                    text: {
+                                        const dq = root.extractDocQuery(root.searchQuery);
+                                        if (dq.length < 2) return "Type at least 2 characters after 'doc ' to search file contents";
+                                        if (root.docSearching) return "Searching documents…";
+                                        return "No matching document contents found";
+                                    }
+                                    color: root.textSecondary
+                                    font.pixelSize: 12
                                 }
 
                                 Rectangle {
@@ -1162,9 +1618,17 @@ PlasmoidItem {
 
                                     Text {
                                         Layout.fillWidth: true
-                                        text: launcherWin.hasRunnerResults
-                                            ? (root.runnerMatches.count + " result(s) · KRunner universal search")
-                                            : (displayModel.count + " app match(es)")
+                                        text: {
+                                            if (launcherWin.explicitDocMode) {
+                                                return docResultsModel.count + " document match(es) · Enter to open with xdg-open";
+                                            }
+                                            const base = launcherWin.hasRunnerResults
+                                                ? (root.runnerMatches.count + " result(s)")
+                                                : (displayModel.count + " app match(es)");
+                                            return launcherWin.showDocsSection && docResultsModel.count > 0
+                                                ? (base + "  ·  " + docResultsModel.count + " document(s)")
+                                                : base;
+                                        }
                                         color: root.textMuted
                                         font.pixelSize: 11
                                     }
