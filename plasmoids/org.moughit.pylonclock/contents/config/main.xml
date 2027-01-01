@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <group name="General">
+    <entry name="accentColor" type="String">
+      <default>#B8B4F2</default>
+    </entry>
+    <entry name="secondaryAccent" type="String">
+      <default>#F2B8D0</default>
+    </entry>
+    <entry name="surfaceColor" type="String">
+      <default>#1E1E38</default>
+    </entry>
+    <entry name="rimColor" type="String">
+      <default>#383861</default>
+    </entry>
+    <entry name="textColor" type="String">
+      <default>#ECEBFF</default>
+    </entry>
+    <entry name="surfaceMode" type="String">
+      <default>glossy</default>
+    </entry>
+    <entry name="surfaceAlpha" type="Double">
+      <default>0.97</default>
+    </entry>
+    <entry name="rimWidth" type="Int">
+      <default>1</default>
+    </entry>
+    <entry name="rimAlpha" type="Double">
+      <default>1.0</default>
+    </entry>
+  </group>
+</kcfg>

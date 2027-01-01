@@ -18,16 +18,20 @@ PlasmoidItem {
     preferredRepresentation: fullRepresentation
     compactRepresentation: null
 
-    readonly property color accentColor: Kirigami.Theme.highlightColor
-    readonly property color cardBg: Qt.rgba(20 / 255, 24 / 255, 29 / 255, 0.98) // #14181D @ 98%
-    readonly property color cardBorder: "#28303A"
-    readonly property color iconBg: "#1D232C"
-    readonly property color pillBorder: "#4B5563"
-    readonly property color dividerColor: "#232A34"
-    readonly property color textPrimary: "#EEF2F8"
-    readonly property color textSubtitle: "#9AA4B2"
-    readonly property color textMuted: "#8B95A5"
-    readonly property color textDim: "#6E7785"
+    readonly property color accentColor: Plasmoid.configuration.accentColor || Kirigami.Theme.highlightColor
+    readonly property color surfaceRaw: Plasmoid.configuration.surfaceColor || "#1E1E38"
+    readonly property color elevatedRaw: Plasmoid.configuration.surfaceElevated || "#262646"
+    readonly property bool isLightSurface: (0.299 * surfaceRaw.r + 0.587 * surfaceRaw.g + 0.114 * surfaceRaw.b) > 0.58
+    readonly property color cardBg: Qt.alpha(elevatedRaw, 0.98)
+    readonly property color cardBorder: Plasmoid.configuration.rimColor || "#383861"
+    readonly property color iconBg: isLightSurface ? Qt.darker(surfaceRaw, 1.04) : Qt.lighter(surfaceRaw, 1.18)
+    readonly property color pillBorder: Qt.alpha(cardBorder, 1.0)
+    readonly property color dividerColor: Qt.alpha(cardBorder, 0.85)
+    readonly property color textPrimary: Plasmoid.configuration.textColor || "#ECEBFF"
+    readonly property color textSubtitle: Plasmoid.configuration.mutedColor || "#A8A4CC"
+    readonly property color textMuted: Qt.alpha(textSubtitle, 0.92)
+    readonly property color textDim: Qt.alpha(textSubtitle, 0.72)
+    readonly property color hoverTint: isLightSurface ? Qt.darker(elevatedRaw, 1.08) : Qt.lighter(elevatedRaw, 1.24)
 
     readonly property string helperPath: Qt.resolvedUrl("../scripts/active-apps-helper.py").toString().replace(/^file:\/\//, "")
 
@@ -103,18 +107,46 @@ PlasmoidItem {
         onNewData: function(source, data) {
             const out = (data && data.stdout !== undefined) ? String(data.stdout).trim() : "";
             execSrc.disconnectSource(source);
-            if (source.indexOf("--list") >= 0) {
-                root.loadingApps = false;
+            if (source.indexOf("--list") >= 0 || source.indexOf("--cached") >= 0) {
+                if (source.indexOf("--list") >= 0) {
+                    root.loadingApps = false;
+                }
                 if (out.length > 0) {
                     try {
                         const parsed = JSON.parse(out);
-                        root.trayApps = Array.isArray(parsed.apps) ? parsed.apps : [];
-                        root.removableDrives = Array.isArray(parsed.drives) ? parsed.drives : [];
+                        if (Array.isArray(parsed.apps)) {
+                            root.trayApps = parsed.apps;
+                        }
+                        if (Array.isArray(parsed.drives)) {
+                            root.removableDrives = parsed.drives;
+                        }
                     } catch (e) {
                         // Keep last valid list
                     }
                 }
             }
+        }
+    }
+
+    Timer {
+        id: warmupTimer
+        interval: 1200
+        repeat: false
+        running: true
+        onTriggered: {
+            root.ensureSheetWindow();
+            root.runCmd("python3 " + root.shellQuote(root.helperPath) + " --cached #w=" + Date.now());
+            bgRefreshTimer.restart();
+        }
+    }
+
+    Timer {
+        id: bgRefreshTimer
+        interval: 30
+        repeat: false
+        onTriggered: {
+            root.refreshActiveApps();
+            root.fetchWeatherIfStale(false);
         }
     }
 
@@ -234,17 +266,14 @@ PlasmoidItem {
             win.visualParent = root.buttonItem;
         }
         const willOpen = !win.visible;
-        Qt.callLater(function() {
-            if (willOpen) {
-                root.currentView = "main";
-                root.refreshActiveApps();
-                root.fetchWeatherIfStale(false);
-                win.visible = true;
-                win.requestActivate();
-            } else {
-                win.visible = false;
-            }
-        });
+        if (willOpen) {
+            root.currentView = "main";
+            win.visible = true;
+            win.requestActivate();
+            bgRefreshTimer.restart();
+        } else {
+            win.visible = false;
+        }
     }
 
     function closeSheet() {
@@ -307,7 +336,7 @@ PlasmoidItem {
                 isMask: true
                 color: (root.sheetWin && root.sheetWin.visible) || btnArea.containsMouse
                     ? root.textPrimary
-                    : "#DCE4F7"
+                    : root.textPrimary
             }
 
             // Tiny accent unread badge dot
@@ -320,7 +349,7 @@ PlasmoidItem {
                 visible: notifModel.count > 0
                 color: root.accentColor
                 border.width: 1
-                border.color: "#0E1116"
+                border.color: root.surfaceRaw
             }
         }
 
@@ -398,7 +427,7 @@ PlasmoidItem {
         Layout.fillWidth: true
         Layout.preferredHeight: 58
         radius: 16
-        color: rowMa.containsMouse ? Qt.rgba(255 / 255, 255 / 255, 255 / 255, 0.045) : "transparent"
+        color: rowMa.containsMouse ? Qt.alpha(root.textPrimary, 0.06) : "transparent"
 
         Behavior on color { ColorAnimation { duration: 100 } }
 
@@ -422,7 +451,7 @@ PlasmoidItem {
                 radius: 18
                 color: root.iconBg
                 border.width: 1
-                border.color: Qt.rgba(255 / 255, 255 / 255, 255 / 255, 0.05)
+                border.color: Qt.alpha(root.textPrimary, 0.07)
 
                 Kirigami.Icon {
                     anchors.centerIn: parent
@@ -464,54 +493,44 @@ PlasmoidItem {
         }
     }
 
-    // Floating Material 3 Expressive Sheet (Wayland-native DashboardWindow, zero blur)
+    // Floating Material 3 Expressive Sheet (tightly-sized PlasmaCore.Dialog — zero fullscreen blur leak!)
     Component {
         id: sheetWinComponent
 
-        Kicker.DashboardWindow {
+        PlasmaCore.Dialog {
             id: sheetWin
             visible: false
-            backgroundColor: Qt.rgba(6 / 255, 8 / 255, 12 / 255, 0.28)
+            location: PlasmaCore.Types.TopEdge
+            type: PlasmaCore.Dialog.Normal
+            backgroundHints: PlasmaCore.Dialog.NoBackground
+            hideOnWindowDeactivate: true
+            flags: Qt.WindowStaysOnTopHint
 
-            onKeyEscapePressed: {
-                if (root.currentView !== "main") {
-                    root.currentView = "main";
-                } else {
-                    sheetWin.visible = false;
-                }
-            }
-
-            Item {
+            mainItem: Item {
                 id: winRoot
-                anchors.fill: parent
+                implicitWidth: 360
+                implicitHeight: Math.min(560, Math.max(190, mainCol.implicitHeight + 36))
+                width: implicitWidth
+                height: implicitHeight
+                focus: true
 
-                // Click outside card dismisses cleanly
-                MouseArea {
-                    anchors.fill: parent
-                    onClicked: sheetWin.visible = false
+                Keys.onEscapePressed: {
+                    if (root.currentView !== "main") {
+                        root.currentView = "main";
+                    } else {
+                        sheetWin.visible = false;
+                    }
                 }
 
                 // Floating Opaque Obsidian Material 3 Card
                 Rectangle {
                     id: card
-                    anchors.top: parent.top
-                    anchors.right: parent.right
-                    anchors.topMargin: 46
-                    anchors.rightMargin: 18
-                    width: 360
-                    height: Math.min(560, Math.max(190, mainCol.implicitHeight + 36))
+                    anchors.fill: parent
                     radius: 28
                     color: root.cardBg
                     border.width: 1
                     border.color: root.cardBorder
                     clip: true
-
-                    // Prevent click-through to backdrop
-                    MouseArea {
-                        anchors.fill: parent
-                        acceptedButtons: Qt.LeftButton | Qt.RightButton
-                        onClicked: function(mouse) { mouse.accepted = true; }
-                    }
 
                     ColumnLayout {
                         id: mainCol
@@ -537,7 +556,7 @@ PlasmoidItem {
                                 height: 32
                                 radius: 16
                                 visible: root.currentView !== "main"
-                                color: backMa.containsMouse ? "#232A34" : root.iconBg
+                                color: backMa.containsMouse ? root.hoverTint : root.iconBg
                                 border.width: 1
                                 border.color: root.cardBorder
 
@@ -630,7 +649,7 @@ PlasmoidItem {
                                 contentItem: Rectangle {
                                     implicitWidth: 4
                                     radius: 2
-                                    color: "#323B47"
+                                    color: root.cardBorder
                                 }
                                 background: Item {}
                             }
@@ -862,7 +881,7 @@ PlasmoidItem {
                                     width: ListView.view.width
                                     height: 44
                                     radius: 14
-                                    color: clipRowMa.containsMouse ? "#232B36" : root.iconBg
+                                    color: clipRowMa.containsMouse ? root.hoverTint : root.iconBg
                                     border.width: 1
                                     border.color: index === 0 ? Qt.alpha(root.accentColor, 0.55) : root.dividerColor
 

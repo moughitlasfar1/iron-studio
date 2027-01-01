@@ -3,6 +3,7 @@ import QtQuick.Layouts
 import org.kde.plasma.plasmoid
 import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.components as PC3
+import org.kde.plasma.plasma5support as P5Support
 import org.kde.taskmanager as TaskManager
 import org.kde.kirigami as Kirigami
 
@@ -21,10 +22,17 @@ PlasmoidItem {
     readonly property int dockThickness: baseIconSize + 16
     readonly property bool magEnabled: Plasmoid.configuration.magnificationEnabled !== false
     readonly property bool bounceEnabled: Plasmoid.configuration.bounceEnabled !== false
-    readonly property color accentCol: Plasmoid.configuration.accentColor || "#94e2d5"
+    readonly property color accentCol: Plasmoid.configuration.accentColor || "#B8B4F2"
+    readonly property color secondaryAccentCol: Plasmoid.configuration.secondaryAccent || "#F2B8D0"
+    readonly property color surfaceCol: Plasmoid.configuration.surfaceColor || "#1E1E38"
+    readonly property bool showPylonLauncher: false
     readonly property bool showSeparator: Plasmoid.configuration.showSeparator !== false
     readonly property string indicatorStyle: Plasmoid.configuration.indicatorStyle || "pill"
     readonly property bool hoverHighlight: Plasmoid.configuration.hoverHighlight === true
+    readonly property int sepGap: 14
+    readonly property bool hasUnpinnedWindows: root.showSeparator
+        && tasksModel.launcherList.length > 0
+        && tasksModel.count > tasksModel.launcherList.length
 
     property real pointerPos: -1000
     property bool pointerInside: false
@@ -74,10 +82,20 @@ PlasmoidItem {
     fullRepresentation: Item {
         id: dockRoot
         clip: false
-        Layout.preferredWidth: root.isVertical ? root.dockThickness : Math.max(80, dockGrid.implicitWidth + 8)
-        Layout.minimumWidth: root.isVertical ? root.dockThickness : Math.max(80, dockGrid.implicitWidth + 8)
-        Layout.preferredHeight: root.isVertical ? Math.max(80, dockGrid.implicitHeight + 8) : root.dockThickness
-        Layout.minimumHeight: root.isVertical ? Math.max(80, dockGrid.implicitHeight + 8) : root.dockThickness
+        readonly property real rawMainExtent: Math.max(
+            80,
+            (root.isVertical ? dockGrid.implicitHeight : dockGrid.implicitWidth) + 14
+        )
+        property real morphExtent: rawMainExtent
+        Behavior on morphExtent {
+            NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
+        }
+        onRawMainExtentChanged: morphExtent = rawMainExtent
+
+        Layout.preferredWidth: root.isVertical ? root.dockThickness : Math.round(morphExtent)
+        Layout.minimumWidth: root.isVertical ? root.dockThickness : Math.round(morphExtent)
+        Layout.preferredHeight: root.isVertical ? Math.round(morphExtent) : root.dockThickness
+        Layout.minimumHeight: root.isVertical ? Math.round(morphExtent) : root.dockThickness
         Layout.alignment: root.isVertical
             ? (root.isLeftEdge ? (Qt.AlignLeft | Qt.AlignVCenter) : (Qt.AlignRight | Qt.AlignVCenter))
             : (Qt.AlignBottom | Qt.AlignHCenter)
@@ -87,10 +105,20 @@ PlasmoidItem {
 
         Grid {
             id: dockGrid
+            anchors.centerIn: parent
             columns: root.isVertical ? 1 : Math.max(1, taskRepeater.count)
             spacing: root.slotSpacing
-            anchors.centerIn: parent
             clip: false
+
+            move: Transition {
+                NumberAnimation { properties: "x,y"; duration: 210; easing.type: Easing.OutCubic }
+            }
+            add: Transition {
+                ParallelAnimation {
+                    NumberAnimation { property: "opacity"; from: 0.0; to: 1.0; duration: 180; easing.type: Easing.OutCubic }
+                    NumberAnimation { property: "scale"; from: 0.72; to: 1.0; duration: 220; easing.type: Easing.OutBack }
+                }
+            }
 
             HoverHandler {
                 id: dockHover
@@ -116,14 +144,17 @@ PlasmoidItem {
                     required property int index
                     required property var model
 
-                    width: root.isVertical ? root.dockThickness : root.slotSize
-                    height: root.isVertical ? root.slotSize : root.dockThickness
+                    readonly property bool showLeadingSep: root.hasUnpinnedWindows
+                        && delegateItem.index === tasksModel.launcherList.length
+                    readonly property int leadingPad: delegateItem.showLeadingSep ? root.sepGap : 0
+
+                    width: root.isVertical ? root.dockThickness : (root.slotSize + leadingPad)
+                    height: root.isVertical ? (root.slotSize + leadingPad) : root.dockThickness
                     clip: false
 
-                    readonly property bool showLeadingSep: root.showSeparator
-                        && tasksModel.launcherList.length > 0
-                        && delegateItem.index === tasksModel.launcherList.length
-                    readonly property real centerPos: root.isVertical ? (y + height / 2) : (x + width / 2)
+                    readonly property real centerPos: root.isVertical
+                        ? (y + leadingPad + (height - leadingPad) / 2)
+                        : (x + leadingPad + (width - leadingPad) / 2)
                     readonly property real dist: Math.abs(root.activePos - centerPos) / root.stride
                     readonly property real hoverFactor: (root.waveActive && dist < 2.1)
                         ? 0.5 * (1 + Math.cos(Math.PI * dist / 2.1))
@@ -139,14 +170,15 @@ PlasmoidItem {
 
                     z: Math.round(hoverFactor * 100)
 
-                    // Subtle hairline separator between pinned launchers and unpinned open apps
+                    // Subtle vertical divider — ONLY visible when at least one unpinned running app exists
                     Rectangle {
                         visible: delegateItem.showLeadingSep
-                        color: Qt.rgba(205 / 255, 214 / 255, 244 / 255, 0.24)
-                        width: root.isVertical ? Math.round(root.baseIconSize * 0.55) : 1
-                        height: root.isVertical ? 1 : Math.round(root.baseIconSize * 0.55)
-                        x: root.isVertical ? Math.round((parent.width - width) / 2) : -Math.round(root.slotSpacing / 2)
-                        y: root.isVertical ? -Math.round(root.slotSpacing / 2) : Math.round((parent.height - height) / 2)
+                        color: Qt.alpha(root.accentCol, 0.34)
+                        radius: 1
+                        width: root.isVertical ? Math.round(root.baseIconSize * 0.56) : 2
+                        height: root.isVertical ? 2 : Math.round(root.baseIconSize * 0.56)
+                        x: root.isVertical ? Math.round((parent.width - width) / 2) : Math.round((root.sepGap - root.slotSpacing) / 2)
+                        y: root.isVertical ? Math.round((root.sepGap - root.slotSpacing) / 2) : Math.round((parent.height - height) / 2)
                     }
 
                     // Optional expressive tonal hover backing (material-expressive)
@@ -156,7 +188,9 @@ PlasmoidItem {
                         height: root.baseIconSize + 10
                         radius: 16
                         anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.horizontalCenterOffset: root.isVertical ? 0 : Math.round(delegateItem.leadingPad / 2)
                         anchors.verticalCenter: root.isVertical ? parent.verticalCenter : undefined
+                        anchors.verticalCenterOffset: root.isVertical ? Math.round(delegateItem.leadingPad / 2) : 0
                         anchors.bottom: root.isVertical ? undefined : parent.bottom
                         anchors.bottomMargin: root.isVertical ? 0 : 5
                         color: Qt.alpha(root.accentCol, 0.18)
@@ -199,7 +233,9 @@ PlasmoidItem {
                         width: root.baseIconSize
                         height: root.baseIconSize
                         anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.horizontalCenterOffset: root.isVertical ? 0 : Math.round(delegateItem.leadingPad / 2)
                         anchors.verticalCenter: root.isVertical ? parent.verticalCenter : undefined
+                        anchors.verticalCenterOffset: root.isVertical ? Math.round(delegateItem.leadingPad / 2) : 0
                         anchors.bottom: root.isVertical ? undefined : parent.bottom
                         anchors.bottomMargin: root.isVertical ? 0 : 10
                         clip: false
@@ -266,9 +302,11 @@ PlasmoidItem {
                             ? 5
                             : (root.indicatorStyle === "dot" ? (activeWin ? 5 : 4) : 4)
                         anchors.horizontalCenter: root.isVertical ? undefined : parent.horizontalCenter
+                        anchors.horizontalCenterOffset: root.isVertical ? 0 : Math.round(delegateItem.leadingPad / 2)
                         anchors.bottom: root.isVertical ? undefined : parent.bottom
                         anchors.bottomMargin: root.isVertical ? 0 : (root.indicatorStyle === "bar" ? 2 : 3)
                         anchors.verticalCenter: root.isVertical ? parent.verticalCenter : undefined
+                        anchors.verticalCenterOffset: root.isVertical ? Math.round(delegateItem.leadingPad / 2) : 0
                         anchors.left: (root.isVertical && root.isLeftEdge) ? parent.left : undefined
                         anchors.right: (root.isVertical && !root.isLeftEdge) ? parent.right : undefined
                         anchors.leftMargin: (root.isVertical && root.isLeftEdge) ? 2 : 0
@@ -288,6 +326,8 @@ PlasmoidItem {
                     MouseArea {
                         id: ma
                         anchors.fill: parent
+                        anchors.leftMargin: root.isVertical ? 0 : delegateItem.leadingPad
+                        anchors.topMargin: root.isVertical ? delegateItem.leadingPad : 0
                         acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor

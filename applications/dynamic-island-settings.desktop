@@ -6,3 +6,4 @@ Icon=configure
 Exec=dynamic-island-settings
 Categories=Settings;DesktopSettings;
 Keywords=island;dynamic;media;notifications;
+NoDisplay=true

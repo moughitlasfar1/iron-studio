@@ -8,3 +8,4 @@ Terminal=false
 StartupWMClass=org.moughit.ironstudio
 Categories=Settings;DesktopSettings;
 Keywords=iron;studio;theme;dock;panel;colorizer;island;zen;creator;profile;matugen;
+NoDisplay=true

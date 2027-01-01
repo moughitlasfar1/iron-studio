@@ -16,13 +16,20 @@ PlasmoidItem {
     preferredRepresentation: fullRepresentation
     compactRepresentation: null
 
-    readonly property color accentColor: Kirigami.Theme.highlightColor
-    readonly property string surfaceBg: "#0E1116"
-    readonly property string surfaceElevated: "#14181F"
-    readonly property string borderSubtle: "#232A34"
-    readonly property string textPrimary: "#EEF2F8"
-    readonly property string textSecondary: "#8B949E"
-    readonly property string textMuted: "#6E7681"
+    readonly property color accentColor: Plasmoid.configuration.accentColor || Kirigami.Theme.highlightColor
+    readonly property color secondaryAccent: Plasmoid.configuration.secondaryAccent || Qt.lighter(accentColor, 1.15)
+    readonly property color surfaceBg: Plasmoid.configuration.surfaceColor || "#1E1E38"
+    readonly property color surfaceElevated: Plasmoid.configuration.surfaceElevated || "#262646"
+    readonly property color borderSubtle: Plasmoid.configuration.rimColor || "#383861"
+    readonly property color textPrimary: Plasmoid.configuration.textColor || "#ECEBFF"
+    readonly property color textSecondary: Plasmoid.configuration.mutedColor || "#A8A4CC"
+    readonly property color textMuted: Qt.alpha(textSecondary, 0.78)
+    readonly property bool isLightSurface: (0.299 * surfaceBg.r + 0.587 * surfaceBg.g + 0.114 * surfaceBg.b) > 0.58
+    readonly property color onAccentColor: ((0.299 * accentColor.r + 0.587 * accentColor.g + 0.114 * accentColor.b) > 0.58) ? "#1E1E38" : "#FFFFFF"
+    readonly property color surfaceHover: isLightSurface ? Qt.darker(surfaceElevated, 1.07) : Qt.lighter(surfaceElevated, 1.18)
+    readonly property color chipBg: isLightSurface ? Qt.darker(surfaceElevated, 1.05) : Qt.lighter(surfaceBg, 1.24)
+    readonly property color chipHover: isLightSurface ? Qt.darker(surfaceElevated, 1.12) : Qt.lighter(surfaceElevated, 1.26)
+    readonly property color backdropDim: Qt.rgba(surfaceBg.r * 0.45, surfaceBg.g * 0.45, surfaceBg.b * 0.45, 0.58)
 
     readonly property var categoryTabs: [
         { id: "favorites",    label: "Favorites" },
@@ -740,7 +747,7 @@ PlasmoidItem {
         Kicker.DashboardWindow {
             id: launcherWin
             visible: false
-            backgroundColor: Qt.rgba(6 / 255, 8 / 255, 12 / 255, 0.56)
+            backgroundColor: root.backdropDim
 
             property bool expandedToGrid: !root.defaultSpotlightMode
             property string activeSection: "apps"
@@ -857,7 +864,7 @@ PlasmoidItem {
                             ? 76
                             : Math.min(Math.min(580, parent.height - 88), 124 + launcherWin.resultsBodyHeight))
                     radius: launcherWin.isSpotlightCompact ? 28 : 24
-                    color: Qt.rgba(14 / 255, 17 / 255, 22 / 255, 0.98)
+                    color: Qt.alpha(root.surfaceBg, 0.98)
                     border.width: 1
                     border.color: launcherWin.isSpotlightCompact
                         ? Qt.alpha(root.accentColor, 0.30)
@@ -875,7 +882,7 @@ PlasmoidItem {
                         anchors.leftMargin: 28
                         anchors.rightMargin: 28
                         height: 1
-                        color: Qt.rgba(255 / 255, 255 / 255, 255 / 255, 0.05)
+                        color: Qt.alpha(root.textPrimary, 0.05)
                     }
 
                     MouseArea {
@@ -897,17 +904,22 @@ PlasmoidItem {
                         anchors.bottomMargin: launcherWin.isSpotlightCompact ? 14 : 14
                         spacing: launcherWin.isSpotlightCompact ? 0 : 12
 
-                        // 1. Top Pill Search Bar + Spotlight/Grid Toggle Controls
+                        // 1. Top Pill Search Bar + Spotlight/Grid Toggle Controls (with smooth search-expand pop)
                         Rectangle {
                             id: searchBox
                             Layout.fillWidth: true
                             Layout.preferredHeight: 48
                             radius: 24
                             color: root.surfaceElevated
-                            border.width: 1
+                            border.width: searchField.activeFocus ? 1.5 : 1
                             border.color: searchField.activeFocus
                                 ? Qt.alpha(root.accentColor, 0.72)
                                 : root.borderSubtle
+                            scale: searchField.activeFocus ? 1.0 : 0.985
+
+                            Behavior on scale {
+                                NumberAnimation { duration: 170; easing.type: Easing.OutBack }
+                            }
 
                             Behavior on border.color {
                                 ColorAnimation { duration: 140 }
@@ -1106,7 +1118,7 @@ PlasmoidItem {
                                     Layout.preferredHeight: 28
                                     radius: 14
                                     visible: searchField.text.length > 0
-                                    color: clearArea.containsMouse ? "#232A34" : "transparent"
+                                    color: clearArea.containsMouse ? root.chipHover : "transparent"
 
                                     Kirigami.Icon {
                                         anchors.centerIn: parent
@@ -1136,7 +1148,7 @@ PlasmoidItem {
                                     Layout.preferredHeight: 30
                                     radius: 15
                                     color: defModeArea.containsMouse
-                                        ? "#232A34"
+                                        ? root.chipHover
                                         : (root.defaultSpotlightMode ? Qt.alpha(root.accentColor, 0.14) : "transparent")
                                     border.width: 1
                                     border.color: root.defaultSpotlightMode ? Qt.alpha(root.accentColor, 0.42) : "transparent"
@@ -1175,7 +1187,7 @@ PlasmoidItem {
                                     radius: 16
                                     color: launcherWin.expandedToGrid
                                         ? Qt.alpha(root.accentColor, 0.18)
-                                        : (expandArea.containsMouse ? "#232A34" : "#1A202B")
+                                        : (expandArea.containsMouse ? root.chipHover : root.chipBg)
                                     border.width: 1
                                     border.color: (launcherWin.expandedToGrid || expandArea.containsMouse)
                                         ? Qt.alpha(root.accentColor, 0.52)
@@ -1246,7 +1258,7 @@ PlasmoidItem {
                                         contentItem: Rectangle {
                                             implicitWidth: 4
                                             radius: 2
-                                            color: "#2C3542"
+                                            color: root.borderSubtle
                                         }
                                         background: Item {}
                                     }
@@ -1276,7 +1288,7 @@ PlasmoidItem {
                                         radius: 14
                                         color: isCur
                                             ? Qt.alpha(root.accentColor, 0.16)
-                                            : (resArea.containsMouse ? "#191F29" : "transparent")
+                                            : (resArea.containsMouse ? root.surfaceHover : "transparent")
                                         border.width: 1
                                         border.color: isCur
                                             ? Qt.alpha(root.accentColor, 0.50)
@@ -1321,7 +1333,7 @@ PlasmoidItem {
                                             Rectangle {
                                                 visible: resRow.rCat.length > 0
                                                 radius: 8
-                                                color: "#1B212C"
+                                                color: root.chipBg
                                                 border.width: 1
                                                 border.color: root.borderSubtle
                                                 Layout.preferredHeight: 22
@@ -1389,7 +1401,7 @@ PlasmoidItem {
                                     Layout.preferredHeight: 28
                                     visible: launcherWin.showDocsSection
                                     radius: 9
-                                    color: docHdrArea.containsMouse ? "#191F29" : "transparent"
+                                    color: docHdrArea.containsMouse ? root.surfaceHover : "transparent"
 
                                     RowLayout {
                                         anchors.fill: parent
@@ -1415,7 +1427,7 @@ PlasmoidItem {
 
                                         Rectangle {
                                             radius: 7
-                                            color: "#1B212C"
+                                            color: root.chipBg
                                             border.width: 1
                                             border.color: root.borderSubtle
                                             Layout.preferredHeight: 18
@@ -1480,7 +1492,7 @@ PlasmoidItem {
                                         contentItem: Rectangle {
                                             implicitWidth: 4
                                             radius: 2
-                                            color: "#2C3542"
+                                            color: root.borderSubtle
                                         }
                                         background: Item {}
                                     }
@@ -1505,7 +1517,7 @@ PlasmoidItem {
                                         radius: 14
                                         color: isCur
                                             ? Qt.alpha(root.accentColor, 0.16)
-                                            : (docArea.containsMouse ? "#191F29" : "transparent")
+                                            : (docArea.containsMouse ? root.surfaceHover : "transparent")
                                         border.width: 1
                                         border.color: isCur
                                             ? Qt.alpha(root.accentColor, 0.50)
@@ -1550,7 +1562,7 @@ PlasmoidItem {
 
                                             Rectangle {
                                                 radius: 8
-                                                color: "#1B212C"
+                                                color: root.chipBg
                                                 border.width: 1
                                                 border.color: root.borderSubtle
                                                 Layout.preferredHeight: 22
@@ -1562,7 +1574,7 @@ PlasmoidItem {
                                                     text: docRow.typeBadge
                                                     color: docRow.matchType === "pdf"
                                                         ? "#F38BA8"
-                                                        : (docRow.matchType === "doc" ? "#89B4FA" : root.textSecondary)
+                                                        : (docRow.matchType === "doc" ? root.secondaryAccent : root.textSecondary)
                                                     font.pixelSize: 10
                                                     font.weight: Font.DemiBold
                                                 }
@@ -1656,8 +1668,9 @@ PlasmoidItem {
                             }
                         }
 
-                        // 2. Horizontal Category Pill Tabs (8 LunariaOS buckets)
+                        // 2. Horizontal Category Pill Tabs (8 LunariaOS buckets + gliding active pill)
                         Rectangle {
+                            id: tabBarWrap
                             Layout.fillWidth: true
                             Layout.preferredHeight: 38
                             radius: 19
@@ -1667,12 +1680,38 @@ PlasmoidItem {
                             border.color: root.borderSubtle
                             opacity: launcherWin.hasQuery ? 0.55 : 1.0
 
+                            // Shared sliding & stretching active pill (zero shaders)
+                            Rectangle {
+                                id: tabGlidePill
+                                property Item targetItem: {
+                                    if (root.searchQuery.trim().length > 0) return null;
+                                    for (let i = 0; i < tabRepeater.count; i++) {
+                                        const it = tabRepeater.itemAt(i);
+                                        if (it && it.isActive) return it;
+                                    }
+                                    return null;
+                                }
+                                visible: targetItem !== null
+                                x: targetItem ? (tabRow.x + targetItem.x) : 4
+                                y: 4
+                                width: targetItem ? targetItem.width : 0
+                                height: tabBarWrap.height - 8
+                                radius: 15
+                                color: root.accentColor
+                                border.width: 0
+
+                                Behavior on x { NumberAnimation { duration: 190; easing.type: Easing.OutCubic } }
+                                Behavior on width { NumberAnimation { duration: 190; easing.type: Easing.OutCubic } }
+                            }
+
                             RowLayout {
+                                id: tabRow
                                 anchors.fill: parent
                                 anchors.margins: 4
                                 spacing: 3
 
                                 Repeater {
+                                    id: tabRepeater
                                     model: root.categoryTabs
 
                                     delegate: Rectangle {
@@ -1684,13 +1723,8 @@ PlasmoidItem {
                                         Layout.fillHeight: true
                                         Layout.minimumWidth: tabLbl.implicitWidth + 14
                                         radius: 15
-                                        color: isActive
-                                            ? Qt.alpha(root.accentColor, 0.20)
-                                            : (tabArea.containsMouse ? "#1D2430" : "transparent")
-                                        border.width: 1
-                                        border.color: isActive
-                                            ? Qt.alpha(root.accentColor, 0.55)
-                                            : "transparent"
+                                        color: (!isActive && tabArea.containsMouse) ? root.surfaceHover : "transparent"
+                                        border.width: 0
 
                                         Behavior on color {
                                             ColorAnimation { duration: 110 }
@@ -1700,7 +1734,7 @@ PlasmoidItem {
                                             id: tabLbl
                                             anchors.centerIn: parent
                                             text: tabPill.modelData.label
-                                            color: tabPill.isActive ? root.textPrimary : (tabArea.containsMouse ? "#D0D7DE" : root.textSecondary)
+                                            color: tabPill.isActive ? root.onAccentColor : (tabArea.containsMouse ? root.textPrimary : root.textSecondary)
                                             font.pixelSize: 12
                                             font.weight: tabPill.isActive ? Font.DemiBold : Font.Medium
                                         }
@@ -1749,7 +1783,7 @@ PlasmoidItem {
                                     contentItem: Rectangle {
                                         implicitWidth: 5
                                         radius: 3
-                                        color: parent.pressed ? Qt.alpha(root.accentColor, 0.65) : "#2C3542"
+                                        color: parent.pressed ? Qt.alpha(root.accentColor, 0.65) : root.borderSubtle
                                     }
                                     background: Item {}
                                 }
@@ -1817,7 +1851,7 @@ PlasmoidItem {
                                                 anchors.horizontalCenter: parent.horizontalCenter
                                                 width: parent.width
                                                 text: appCell.appName
-                                                color: (appCell.isHovered || appCell.isCurrent) ? root.textPrimary : "#D5DCE6"
+                                                color: (appCell.isHovered || appCell.isCurrent) ? root.textPrimary : Qt.alpha(root.textPrimary, 0.88)
                                                 font.pixelSize: 12
                                                 font.weight: (appCell.isHovered || appCell.isCurrent) ? Font.DemiBold : Font.Normal
                                                 horizontalAlignment: Text.AlignHCenter
@@ -1858,7 +1892,7 @@ PlasmoidItem {
                                             }
                                         }
 
-                                        // 1-click Pin/Unpin Star button on top-right corner
+                                        // 1-click Pin/Unpin Star button with liquid bottom-to-top fill
                                         Rectangle {
                                             id: starBtn
                                             z: 5
@@ -1868,14 +1902,30 @@ PlasmoidItem {
                                             width: 24
                                             height: 24
                                             radius: 12
+                                            clip: true
                                             visible: appCell.isPinned || appCell.isHovered
-                                            color: starArea.containsMouse
-                                                ? Qt.alpha(root.accentColor, 0.24)
-                                                : (appCell.isHovered ? Qt.rgba(20 / 255, 24 / 255, 31 / 255, 0.90) : "transparent")
+                                            color: appCell.isHovered ? Qt.alpha(root.surfaceElevated, 0.92) : "transparent"
                                             border.width: (appCell.isHovered || starArea.containsMouse) ? 1 : 0
                                             border.color: starArea.containsMouse
-                                                ? Qt.alpha(root.accentColor, 0.65)
+                                                ? Qt.alpha(root.accentColor, 0.72)
                                                 : root.borderSubtle
+                                            scale: starArea.pressed ? 0.86 : 1.0
+
+                                            Behavior on scale {
+                                                NumberAnimation { duration: 160; easing.type: Easing.OutBack }
+                                            }
+
+                                            Rectangle {
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                anchors.bottom: parent.bottom
+                                                height: appCell.isPinned ? parent.height : 0
+                                                radius: 12
+                                                color: Qt.alpha(root.accentColor, 0.28)
+                                                Behavior on height {
+                                                    NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
+                                                }
+                                            }
 
                                             Text {
                                                 anchors.centerIn: parent
@@ -1896,8 +1946,15 @@ PlasmoidItem {
                                                 onClicked: function(mouse) {
                                                     mouse.accepted = true;
                                                     ctxMenu.visible = false;
+                                                    pinPopAnim.restart();
                                                     root.toggleFavoriteKey(appCell.appKey);
                                                 }
+                                            }
+
+                                            SequentialAnimation {
+                                                id: pinPopAnim
+                                                NumberAnimation { target: starBtn; property: "scale"; to: 1.22; duration: 90; easing.type: Easing.OutCubic }
+                                                NumberAnimation { target: starBtn; property: "scale"; to: 1.0; duration: 170; easing.type: Easing.OutBack }
                                             }
                                         }
                                     }
@@ -2156,7 +2213,7 @@ PlasmoidItem {
                         width: 210
                         height: ctxCol.implicitHeight + 12
                         radius: 14
-                        color: Qt.rgba(14 / 255, 17 / 255, 22 / 255, 0.99)
+                        color: Qt.alpha(root.surfaceElevated, 0.99)
                         border.width: 1
                         border.color: root.borderSubtle
 

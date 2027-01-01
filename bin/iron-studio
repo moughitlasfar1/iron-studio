@@ -49,15 +49,19 @@ IRONLOCK_SRC_DIR = HOME / ".local/share/plasma/look-and-feel/org.moughit.ironloc
 USER_SHELL_DIR = HOME / ".local/share/plasma/shells/org.kde.plasma.desktop"
 SYS_SHELL_DIR = Path("/usr/share/plasma/shells/org.kde.plasma.desktop")
 KSCREENLOCKER_GREET = Path("/usr/lib/kscreenlocker_greet")
+SYNC_SDDM_BIN = HOME / ".local/bin/sync-ironlock-to-sddm.sh"
 LOCKSCREEN_PRESETS = [
     ("classic", "Classic"),
     ("inverted", "Inverted"),
     ("stacked", "Stacked"),
     ("text", "Text"),
     ("one", "One"),
+    ("pylon-rounded", "Pylon Rounded"),
+    ("pylon-editorial", "Pylon Editorial"),
 ]
 PREFERRED_LOCK_FONTS = [
     "Inter",
+    "Noto Serif",
     "Adwaita Sans",
     "Plus Jakarta Sans",
     "Outfit",
@@ -70,7 +74,7 @@ PREFERRED_LOCK_FONTS = [
 ]
 CLOCK_WEIGHTS = ["Regular", "Medium", "SemiBold", "Bold", "ExtraBold"]
 
-BUILTIN_ORDER = ["smooth-dark", "midnight-glass", "coding-zen", "material-expressive"]
+BUILTIN_ORDER = ["pylon-lavender", "pylon-teal", "pylon-berry", "pylon-garden", "pylon-expressive", "smooth-dark", "midnight-glass", "coding-zen", "material-expressive"]
 FONT_CHOICES = ["Adwaita Sans", "JetBrains Mono", "Adwaita Mono", "Noto Sans"]
 INDICATOR_KEYS = ["pill", "dot", "bar"]
 INDICATOR_LABELS = ["Pill + Dot", "Minimal Dot", "Expressive Bar"]
@@ -155,9 +159,79 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "text": "#cdd6f4",
         "tint_from_accent": True,
     },
+    "pylon": {
+        "name": "Pylon Expressive",
+        "desc": "Warm espresso obsidian & ember orange",
+        "bg": "#1a120e",
+        "alpha": 0.96,
+        "hover_bg": "#261b15",
+        "hover_alpha": 0.98,
+        "rim": "#3d2b22",
+        "rim_alpha": 1.0,
+        "accent": "#e86f2c",
+        "text": "#f5e6d3",
+    },
+    "pylon-lavender": {
+        "name": "Pylon Lavender",
+        "desc": "Twilight indigo & pastel lavender M3",
+        "bg": "#1e1e38",
+        "alpha": 0.96,
+        "hover_bg": "#262646",
+        "hover_alpha": 0.98,
+        "rim": "#383861",
+        "rim_alpha": 1.0,
+        "accent": "#b8b4f2",
+        "text": "#ecebff",
+    },
+    "pylon-teal": {
+        "name": "Pylon Teal",
+        "desc": "Deep teal & cyan pastel pills",
+        "bg": "#0d383d",
+        "alpha": 0.96,
+        "hover_bg": "#13484e",
+        "hover_alpha": 0.98,
+        "rim": "#1f6068",
+        "rim_alpha": 1.0,
+        "accent": "#72e5ef",
+        "text": "#e6fbfc",
+    },
+    "pylon-berry": {
+        "name": "Pylon Berry",
+        "desc": "Plum berry & rose pastel controls",
+        "bg": "#4a2029",
+        "alpha": 0.96,
+        "hover_bg": "#5a2833",
+        "hover_alpha": 0.98,
+        "rim": "#733644",
+        "rim_alpha": 1.0,
+        "accent": "#f6b0bb",
+        "text": "#fdeef1",
+    },
+    "pylon-garden": {
+        "name": "Pylon Garden",
+        "desc": "Light sunlit cream & warm taupe",
+        "bg": "#f5f1ec",
+        "alpha": 0.96,
+        "hover_bg": "#eae3da",
+        "hover_alpha": 0.98,
+        "rim": "#d5ccc0",
+        "rim_alpha": 1.0,
+        "accent": "#6d6257",
+        "text": "#2b2520",
+    },
 }
 
 GALLERY_WIDGETS: list[dict[str, Any]] = [
+    {
+        "type": "org.moughit.pylonclock",
+        "title": "Pylon Scalloped Clock",
+        "desc": "12-lobe M3 Expressive scalloped analog clock",
+        "x": 680,
+        "y": 120,
+        "w": 240,
+        "h": 240,
+        "default_surface": "glossy",
+    },
     {
         "type": "org.moughit.mondclock",
         "title": "Mond Hero Clock",
@@ -356,6 +430,18 @@ def set_kv(secs: list[tuple[str | None, list[str]]], header: str, key: str, val:
 
 
 def plasma_eval(script: str, timeout: float = 10.0) -> str:
+    # Prefer direct D-Bus call so large Panel Colorizer JSON payloads never hit MAX_ARG_STRLEN.
+    try:
+        import dbus  # type: ignore
+        bus = dbus.SessionBus()
+        obj = bus.get_object("org.kde.plasmashell", "/PlasmaShell")
+        iface = dbus.Interface(obj, "org.kde.PlasmaShell")
+        return str(iface.evaluateScript(script, timeout=timeout)).strip()
+    except ImportError:
+        pass
+    except Exception as exc:
+        if len(script.encode("utf-8")) > 100_000:
+            raise RuntimeError(f"evaluateScript via dbus failed: {exc}") from exc
     r = subprocess.run(
         ["qdbus6", "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", script],
         capture_output=True,
@@ -844,6 +930,7 @@ class ProfileManager:
             "color_scheme": profile.get("color_scheme", "Lagoon"),
             "wallpaper": profile.get("wallpaper", ""),
             "accent_color": profile["accent_color"],
+            "secondary_accent": profile.get("secondary_accent", mix_hex(profile["accent_color"], "#ffffff", 0.25)),
             "surface_bg": profile["surface_bg"],
             "surface_alpha": float(profile.get("surface_alpha", 0.94)),
             "hover_bg": profile.get("hover_bg", mix_hex(profile["surface_bg"], "#ffffff", 0.08)),
@@ -853,7 +940,9 @@ class ProfileManager:
             "rim_width": int(profile.get("rim_width", 1)),
             "rim_border": bool(profile.get("rim_border", True)),
             "text_color": profile.get("text_color", "#cdd6f4"),
+            "muted_color": profile.get("muted_color", "#A8A4CC"),
             "font_family": profile.get("font_family", "Adwaita Sans"),
+            "di_theme": profile.get("di_theme", ""),
             "top_bar_mode": tb.get("mode", "islands"),
             "top_floating": bool(tb.get("floating", True)),
             "top_hiding": tb.get("hiding", "dodgewindows"),
@@ -862,6 +951,7 @@ class ProfileManager:
             "top_opacity": round(float(profile.get("surface_alpha", 0.94)) * 100),
             "show_app_title": bool(tb.get("show_app_title", True)),
             "show_global_menu": bool(tb.get("show_global_menu", True)),
+            "clock_left": bool(tb.get("clock_left", False)),
             "clock_format": tb.get("clock_format", "ddd d MMM"),
             "clock_font_size": int(tb.get("clock_font_size", 9)),
             "clock_font_weight": int(tb.get("clock_font_weight", 600)),
@@ -878,6 +968,11 @@ class ProfileManager:
             "dock_show_separator": bool(dk.get("show_separator", True)),
             "dock_indicator_style": dk.get("indicator_style", "pill"),
             "dock_hover_highlight": bool(dk.get("hover_highlight", False)),
+            "dock_show_pylon_launcher": bool(dk.get("show_pylon_launcher", False)),
+            "qt_style": str(profile.get("qtStyle", "Breeze")),
+            "icon_theme": str(profile.get("iconTheme", "")),
+            "ui_radius": int(profile.get("uiRadius", 20)),
+            "settings_accent_mode": str(profile.get("settingsAccentMode", "pastel")),
             "desktop_widgets": bool(wg.get("enabled", True)),
             "clock_style": wg.get("clock_style", "stacked"),
             "launcher_style": profile.get("launcher_style", "kickerdash"),
@@ -893,18 +988,11 @@ class ProfileManager:
             except subprocess.TimeoutExpired:
                 pass
 
-        scheme = state["color_scheme"]
-        if scheme:
-            try:
-                subprocess.run(["plasma-apply-colorscheme", scheme], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
-            except subprocess.TimeoutExpired:
-                pass
-        try:
-            subprocess.run(["plasma-apply-colorscheme", "--accent-color", state["accent_color"]], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
-        except subprocess.TimeoutExpired:
-            pass
+        # Write canonical active-profile file immediately so open GTK4 apps & Plasma theme sync cleanly
+        atomic_write(ACTIVE_PROFILE_FILE, profile["id"] + "\n")
 
-        IronConfigEngine.apply_state(state, manage_widgets=False, skip_backup=True, skip_colorscheme=True)
+        # Apply full dynamic KDE color scheme (IronActive.colors) + Plasma theme + GTK3/GTK4 inside apply_state()
+        IronConfigEngine.apply_state(state, manage_widgets=False, skip_backup=True, skip_colorscheme=False)
 
         if state["desktop_widgets"]:
             stash_p = ProfileManager._widget_stash_path(profile["id"])
@@ -943,6 +1031,598 @@ class ProfileManager:
                 atomic_write(MODE_STATE, "standard\n")
 
         return state
+
+
+class SystemThemeSync:
+    """Dynamically syncs KDE Color Scheme (IronActive), Qt widgetStyle, icons, Kvantum, Plasma popups, and GTK3/GTK4 CSS."""
+
+    IRON_SCHEME_PATH = HOME / ".local/share/color-schemes/IronActive.colors"
+    PLASMA_THEME_DIR = HOME / ".local/share/plasma/desktoptheme/iron-obsidian"
+    PLASMA_RC = HOME / ".config/plasmarc"
+    GTK3_DIR = HOME / ".config/gtk-3.0"
+    GTK4_DIR = HOME / ".config/gtk-4.0"
+    SETTINGS_PATH = HOME / ".config/iron-studio/settings.json"
+    KVANTUM_DIR = HOME / ".config/Kvantum"
+
+    @staticmethod
+    def get_settings() -> dict[str, Any]:
+        data: dict[str, Any] = {"sync_kde_style": True}
+        try:
+            if SystemThemeSync.SETTINGS_PATH.is_file():
+                raw = json.loads(SystemThemeSync.SETTINGS_PATH.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    data.update(raw)
+        except Exception:
+            pass
+        return data
+
+    @staticmethod
+    def set_sync_kde_style(enabled: bool) -> None:
+        data = SystemThemeSync.get_settings()
+        data["sync_kde_style"] = bool(enabled)
+        atomic_write_json(SystemThemeSync.SETTINGS_PATH, data, indent=2)
+
+    @staticmethod
+    def detect_qt_styles() -> dict[str, bool]:
+        sdir = Path("/usr/lib/qt6/plugins/styles")
+        names = {p.name.lower() for p in sdir.glob("*.so")} if sdir.is_dir() else set()
+        return {
+            "Breeze": any("breeze" in n for n in names),
+            "Kvantum": any("kvantum" in n for n in names),
+            "Darkly": any("darkly" in n for n in names),
+            "Oxygen": any("oxygen" in n for n in names),
+        }
+
+    @staticmethod
+    def detect_icon_themes() -> set[str]:
+        found: set[str] = set()
+        for base in (HOME / ".local/share/icons", Path("/usr/share/icons")):
+            if base.is_dir():
+                for d in base.iterdir():
+                    if d.is_dir() and (d / "index.theme").is_file():
+                        found.add(d.name)
+        return found
+
+    @staticmethod
+    def write_kvantum_theme(pal: dict[str, Any], radius: int = 20) -> None:
+        bg = pal["bg"]
+        surf = pal["hover_bg"]
+        rim = pal["rim"]
+        acc = pal["accent"]
+        text = pal["text"]
+        is_light = SystemThemeSync._luma(bg) > 0.58
+        on_acc = "#1E1E38" if SystemThemeSync._luma(acc) > 0.58 else "#FFFFFF"
+        alt_bg = mix_hex(bg, text, 0.06)
+        dark_bg = mix_hex(bg, "#000000" if not is_light else "#9e968c", 0.14)
+        mid_rim = mix_hex(surf, rim, 0.7)
+        acc_dark = mix_hex(acc, bg, 0.28)
+        acc_bright = mix_hex(acc, text, 0.18)
+
+        # Pick installed rounded base template (KvGnomeDark / KvGnome, fallback KvFlat)
+        sys_kv = Path("/usr/share/Kvantum")
+        candidates = (["KvGnome", "KvFlatLight", "KvFlat"] if is_light else ["KvGnomeDark", "KvFlat"])
+        base_dir = None
+        base_name = ""
+        for cand in candidates:
+            d = sys_kv / cand
+            if (d / f"{cand}.svg").is_file() and (d / f"{cand}.kvconfig").is_file():
+                base_dir = d
+                base_name = cand
+                break
+
+        tdir = SystemThemeSync.KVANTUM_DIR / "IronActive"
+        tdir.mkdir(parents=True, exist_ok=True)
+
+        if base_dir is not None:
+            svg_raw = (base_dir / f"{base_name}.svg").read_text(encoding="utf-8")
+            if is_light:
+                rep_map = {
+                    "#3584e4": acc, "#1c71d8": acc_dark, "#62a0ea": acc_bright, "#b74aff": acc,
+                    "#f8f8f7": surf, "#f6f5f4": bg, "#dedcda": alt_bg, "#e1dedb": alt_bg,
+                    "#d5d0cc": rim, "#d6d1cd": rim, "#cfcac5": rim, "#c9c4bf": mid_rim,
+                    "#cac4bc": mid_rim, "#bfb9b3": mid_rim, "#5a5a5a": text, "#0a0a0a": dark_bg,
+                }
+            else:
+                rep_map = {
+                    "#15539e": acc, "#1c71d8": acc, "#3584e4": acc_bright, "#3daee9": acc,
+                    "#1689c6": acc_dark, "#1376ab": acc_dark, "#147cb4": acc_dark, "#5abff4": acc_bright,
+                    "#b74aff": acc_bright, "#1b1b1b": bg, "#1e1e1e": bg, "#141414": dark_bg,
+                    "#0a0a0a": dark_bg, "#080808": rim, "#070707": dark_bg,
+                    "#262626": bg, "#202020": bg, "#111111": bg, "#313133": bg, "#2f2f31": bg,
+                    "#050505": dark_bg, "#090909": dark_bg, "#0d0d0d": dark_bg, "#0f0f0f": dark_bg,
+                    "#282828": surf, "#2a2a2a": surf, "#2d2d2d": bg, "#2e2e2e": surf,
+                    "#303030": alt_bg, "#323232": surf, "#353535": bg, "#373737": rim, "#383839": rim, "#393939": rim,
+                    "#464646": mid_rim, "#5a5a5a": rim, "#eeeeec": text, "#e6e6e6": text,
+                }
+            hex_re = re.compile(r"#([0-9a-fA-F]{6})")
+            svg_out = hex_re.sub(lambda m: rep_map.get("#" + m.group(1).lower(), m.group(0)), svg_raw)
+            if not is_light:
+                svg_out = svg_out.replace("stop-color:#111", f"stop-color:{bg}")
+            # Normalize menubar-normal gradient (used by Dolphin toolbar/menubar) cleanly to active bg
+            svg_out = re.sub(
+                r'(<linearGradient[^>]*id="linearGradient5035"[^>]*>)(.*?)(</linearGradient>)',
+                lambda m: m.group(1) + f'<stop offset="0" style="stop-color:{bg}"/><stop offset="1" style="stop-color:{bg}"/>' + m.group(3),
+                svg_out,
+                flags=re.S,
+            )
+            # Round Material 3 selection & hover pill corners on itemview-pressed / itemview-toggled
+            rounded_corners = {
+                "itemview-pressed-topleft": "M 40,874 A 4,4 0 0 1 44,870 L 44,874 Z",
+                "itemview-pressed-topright": "M 56,870 A 4,4 0 0 1 60,874 L 56,874 Z",
+                "itemview-pressed-bottomleft": "M 44,890 A 4,4 0 0 1 40,886 L 44,886 Z",
+                "itemview-pressed-bottomright": "M 60,886 A 4,4 0 0 1 56,890 L 56,886 Z",
+                "itemview-toggled-topleft": "M 65,874 A 4,4 0 0 1 69,870 L 69,874 Z",
+                "itemview-toggled-topright": "M 81,870 A 4,4 0 0 1 85,874 L 81,874 Z",
+                "itemview-toggled-bottomleft": "M 69,890 A 4,4 0 0 1 65,886 L 69,886 Z",
+                "itemview-toggled-bottomright": "M 85,886 A 4,4 0 0 1 81,890 L 81,886 Z",
+            }
+            for elem_id, arc_d in rounded_corners.items():
+                svg_out = re.sub(
+                    rf'(<path[^>]*id="{re.escape(elem_id)}"[^>]*d=")[^"]*(")',
+                    lambda m, d=arc_d: m.group(1) + d + m.group(2),
+                    svg_out,
+                )
+            # Soften minimalist scrollbar pill colors (zero translucency, subtle profile-matched tones)
+            sb_idle = mix_hex(rim, acc, 0.35)
+            sb_hover = mix_hex(rim, acc, 0.55)
+            svg_out = re.sub(r"#969696", sb_idle, svg_out, flags=re.I)
+            svg_out = re.sub(r"#a5a5a5", sb_hover, svg_out, flags=re.I)
+            atomic_write(tdir / "IronActive.svg", svg_out)
+
+            kv_raw = (base_dir / f"{base_name}.kvconfig").read_text(encoding="utf-8")
+            # Enforce strict zero-blur, zero-translucency and override [GeneralColors]
+            gen_colors = (
+                "[GeneralColors]\n"
+                f"window.color={bg}\n"
+                f"inactive.window.color={bg}\n"
+                f"base.color={surf}\n"
+                f"inactive.base.color={surf}\n"
+                f"alt.base.color={alt_bg}\n"
+                f"inactive.alt.base.color={alt_bg}\n"
+                f"button.color={surf}\n"
+                f"light.color={rim}\n"
+                f"mid.light.color={mid_rim}\n"
+                f"dark.color={dark_bg}\n"
+                f"mid.color={rim}\n"
+                f"highlight.color={acc}\n"
+                f"inactive.highlight.color={acc_dark}\n"
+                f"text.color={text}\n"
+                f"inactive.text.color={text}\n"
+                f"window.text.color={text}\n"
+                f"inactive.window.text.color={text}\n"
+                f"button.text.color={text}\n"
+                f"disabled.text.color={rim}\n"
+                f"tooltip.text.color={text}\n"
+                f"highlight.text.color={on_acc}\n"
+                f"link.color={acc}\n"
+                f"link.visited.color={acc_bright}\n"
+                f"progress.indicator.text.color={on_acc}\n"
+            )
+            kv_raw = re.sub(r"\[GeneralColors\].*?(?=\n\[|\Z)", gen_colors.rstrip("\n"), kv_raw, flags=re.S)
+            forced_flags = {
+                "composite": "false",
+                "translucent_windows": "false",
+                "blurring": "false",
+                "popup_blurring": "false",
+                "opaque": "true",
+                "reduce_window_opacity": "0",
+                "reduce_menu_opacity": "0",
+                "menu_shadow_depth": "0",
+                "tooltip_shadow_depth": "0",
+                "blur_translucent": "false",
+                "transparent_dolphin_view": "false",
+                "transparent_ktitle_label": "false",
+                "transparent_menutitle": "false",
+                "respect_darkness": "false" if is_light else "true",
+                "scroll_width": "8",
+                "scroll_min_extent": "38",
+                "scroll_arrows": "false",
+                "transient_scrollbar": "true",
+                "transient_groove": "true",
+                "scrollbar_in_view": "true",
+                "toolbar_item_spacing": "4",
+                "toolbar_interior_spacing": "4",
+                "toolbar_icon_size": "20",
+                "layout_spacing": "4",
+            }
+            itemview_overrides = {
+                "frame.top": "8",
+                "frame.bottom": "8",
+                "frame.left": "8",
+                "frame.right": "8",
+                "text.margin.top": "4",
+                "text.margin.bottom": "4",
+                "text.margin.left": "8",
+                "text.margin.right": "8",
+                "text.normal.color": text,
+                "text.normal.inactive.color": mix_hex(bg, text, 0.65),
+                "text.toggle.color": on_acc,
+                "text.press.color": on_acc,
+                "text.focus.color": text,
+            }
+            muted_col = mix_hex(bg, text, 0.65)
+            lines = kv_raw.splitlines()
+            out_lines = []
+            seen: set[str] = set()
+            seen_iv: set[str] = set()
+            cur_sec = ""
+            for ln in lines:
+                s = ln.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    if cur_sec == "[ItemView]":
+                        for ik, iv in itemview_overrides.items():
+                            if ik not in seen_iv:
+                                out_lines.append(f"{ik}={iv}")
+                                seen_iv.add(ik)
+                    cur_sec = s
+                key = ln.split("=", 1)[0].strip() if "=" in ln else ""
+                if key in forced_flags:
+                    out_lines.append(f"{key}={forced_flags[key]}")
+                    seen.add(key)
+                elif cur_sec == "[ItemView]" and key in itemview_overrides:
+                    out_lines.append(f"{key}={itemview_overrides[key]}")
+                    seen_iv.add(key)
+                elif cur_sec in ("[Toolbar]", "[MenuBar]", "[MenuBarItem]") and key in ("text.normal.color", "text.focus.color", "text.press.color", "text.toggle.color"):
+                    out_lines.append(f"{key}={text}")
+                elif cur_sec in ("[Toolbar]", "[MenuBar]", "[MenuBarItem]") and key in ("text.normal.inactive.color", "text.toggle.inactive.color"):
+                    out_lines.append(f"{key}={muted_col}")
+                else:
+                    out_lines.append(ln)
+            if cur_sec == "[ItemView]":
+                for ik, iv in itemview_overrides.items():
+                    if ik not in seen_iv:
+                        out_lines.append(f"{ik}={iv}")
+            atomic_write(tdir / "IronActive.kvconfig", "\n".join(out_lines) + "\n")
+        else:
+            atomic_write(tdir / "IronActive.kvconfig", f"[%General]\ncomposite=false\ntranslucent_windows=false\nblurring=false\npopup_blurring=false\nopaque=true\n\n[GeneralColors]\nwindow.color={bg}\nbase.color={surf}\nhighlight.color={acc}\ntext.color={text}\n")
+        atomic_write(SystemThemeSync.KVANTUM_DIR / "kvantum.kvconfig", "[General]\ntheme=IronActive\n")
+
+    @staticmethod
+    def _luma(hx: str) -> float:
+        r, g, b = hex_to_rgb(hx)
+        return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+
+    @staticmethod
+    def _rgb_str(hx: str) -> str:
+        r, g, b = hex_to_rgb(hx)
+        return f"{r},{g},{b}"
+
+    @staticmethod
+    def build_kde_colors(pal: dict[str, Any], sec_acc: str, muted: str) -> str:
+        bg = pal["bg"]
+        surf = pal["hover_bg"]
+        rim = pal["rim"]
+        acc = pal["accent"]
+        text = pal["text"]
+        is_light = SystemThemeSync._luma(bg) > 0.58
+        on_acc = "#1E1E38" if SystemThemeSync._luma(acc) > 0.58 else "#FFFFFF"
+        alt_bg = mix_hex(bg, text, 0.05)
+        btn_alt = mix_hex(surf, acc, 0.22)
+        sel_bg = mix_hex(surf, acc, 0.36) if not is_light else mix_hex(bg, acc, 0.26)
+        hdr_bg = mix_hex(bg, surf, 0.45)
+        neg = "#d93848" if is_light else "#f38ba8"
+        neu = "#c46d12" if is_light else "#f4a259"
+        pos = "#1e8e4e" if is_light else "#a6e3a1"
+
+        s_bg = SystemThemeSync._rgb_str(bg)
+        s_surf = SystemThemeSync._rgb_str(surf)
+        s_alt = SystemThemeSync._rgb_str(alt_bg)
+        s_btn_alt = SystemThemeSync._rgb_str(btn_alt)
+        s_sel = SystemThemeSync._rgb_str(sel_bg)
+        s_hdr = SystemThemeSync._rgb_str(hdr_bg)
+        s_acc = SystemThemeSync._rgb_str(acc)
+        s_sec = SystemThemeSync._rgb_str(sec_acc)
+        s_on_acc = SystemThemeSync._rgb_str(on_acc)
+        s_text = SystemThemeSync._rgb_str(text)
+        s_muted = SystemThemeSync._rgb_str(muted)
+        s_rim = SystemThemeSync._rgb_str(rim)
+        s_neg = SystemThemeSync._rgb_str(neg)
+        s_neu = SystemThemeSync._rgb_str(neu)
+        s_pos = SystemThemeSync._rgb_str(pos)
+
+        def section(name: str, bg_c: str, alt_c: str, fg_c: str = s_text, focus_c: str = s_acc) -> str:
+            return (
+                f"[{name}]\n"
+                f"BackgroundAlternate={alt_c}\n"
+                f"BackgroundNormal={bg_c}\n"
+                f"DecorationFocus={focus_c}\n"
+                f"DecorationHover={focus_c}\n"
+                f"ForegroundActive={s_acc}\n"
+                f"ForegroundInactive={s_muted}\n"
+                f"ForegroundLink={s_acc}\n"
+                f"ForegroundNegative={s_neg}\n"
+                f"ForegroundNeutral={s_neu}\n"
+                f"ForegroundNormal={fg_c}\n"
+                f"ForegroundPositive={s_pos}\n"
+                f"ForegroundVisited={s_sec}\n"
+            )
+
+        parts = [
+            "[ColorEffects:Disabled]\nColor=56,56,56\nColorAmount=0\nColorEffect=0\nContrastAmount=0.65\nContrastEffect=1\nIntensityAmount=0.1\nIntensityEffect=2\n",
+            f"[ColorEffects:Inactive]\nChangeSelectionColor=false\nColor={s_bg}\nColorAmount=0.025\nColorEffect=2\nContrastAmount=0.1\nContrastEffect=2\nEnable=false\nIntensityAmount=0\nIntensityEffect=0\n",
+            section("Colors:Button", s_surf, s_btn_alt),
+            section("Colors:Complementary", s_bg, s_surf),
+            section("Colors:Header", s_bg, s_surf),
+            section("Colors:Header][Inactive", s_bg, s_bg),
+            section("Colors:Selection", s_acc, s_sel, fg_c=s_on_acc, focus_c=s_acc),
+            section("Colors:Tooltip", s_surf, s_bg),
+            section("Colors:View", s_bg, s_alt),
+            section("Colors:Window", s_bg, s_surf),
+            f"[General]\nColorScheme=IronActive\nName=Iron Active\nAccentColor={s_acc}\nshadeSortColumn=true\n",
+            "[KDE]\ncontrast=4\n",
+            f"[WM]\nactiveBackground={s_bg}\nactiveBlend={s_text}\nactiveForeground={s_text}\ninactiveBackground={s_bg}\ninactiveBlend={s_muted}\ninactiveForeground={s_muted}\nframe={s_rim}\ninactiveFrame={s_bg}\n",
+        ]
+        return "\n".join(parts)
+
+    @staticmethod
+    def _update_plasma_svgs(pal: dict[str, Any], colors_text: str) -> None:
+        tdir = SystemThemeSync.PLASMA_THEME_DIR
+        if not tdir.is_dir():
+            return
+        tmpl_dir = tdir / ".templates"
+        bg = pal["bg"]
+        surf = pal["hover_bg"]
+        rim = pal["rim"]
+        acc = pal["accent"]
+        text = pal["text"]
+        surf_hover = mix_hex(surf, acc, 0.14)
+        atomic_write(tdir / "colors", colors_text)
+
+        css_block = (
+            f"      .ColorScheme-Text {{ color:{text}; }}\n"
+            f"      .ColorScheme-Background {{ color:{bg}; }}\n"
+            f"      .ColorScheme-Highlight {{ color:{acc}; }}\n"
+            f"      .ColorScheme-ViewText {{ color:{text}; }}\n"
+            f"      .ColorScheme-ViewBackground {{ color:{bg}; }}\n"
+            f"      .ColorScheme-ViewHover {{ color:{acc}; }}\n"
+            f"      .ColorScheme-ViewFocus {{ color:{acc}; }}\n"
+            f"      .ColorScheme-ButtonText {{ color:{text}; }}\n"
+            f"      .ColorScheme-ButtonBackground {{ color:{surf}; }}\n"
+            f"      .ColorScheme-ButtonHover {{ color:{acc}; }}\n"
+            f"      .ColorScheme-ButtonFocus {{ color:{acc}; }}"
+        )
+        style_re = re.compile(r'(<style[^>]*id="current-color-scheme"[^>]*>)(.*?)(</style>)', re.S)
+
+        src_root = tmpl_dir if tmpl_dir.is_dir() else tdir
+        for src_svg in sorted(src_root.rglob("*.svg")):
+            if src_root == tdir and ".templates" in src_svg.parts:
+                continue
+            rel = src_svg.relative_to(src_root)
+            dst_svg = tdir / rel
+            try:
+                raw = src_svg.read_text(encoding="utf-8")
+                updated = (
+                    raw.replace("{{BG}}", bg)
+                    .replace("{{SURF}}", surf)
+                    .replace("{{HOVER}}", surf_hover)
+                    .replace("{{RIM}}", rim)
+                    .replace("{{ACCENT}}", acc)
+                    .replace("{{TEXT}}", text)
+                )
+                updated = style_re.sub(lambda m: m.group(1) + "\n" + css_block + "\n    " + m.group(3), updated)
+                if not dst_svg.is_file() or dst_svg.read_text(encoding="utf-8") != updated:
+                    atomic_write(dst_svg, updated)
+            except Exception:
+                continue
+
+        # Clear stale Plasma theme / SVG / icon caches so Calendar & popups reload cleanly
+        cache_dir = HOME / ".cache"
+        if cache_dir.is_dir():
+            for pat in (
+                "plasma_theme_iron-obsidian*",
+                "plasma_svgelements_iron-obsidian*",
+                "plasma-svgelements-iron-obsidian*",
+                "icon-cache.kcache",
+            ):
+                for cf in cache_dir.glob(pat):
+                    try:
+                        cf.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+        # Bounce Plasma desktop theme live so cached dialog SVGs reload immediately
+        try:
+            is_light = SystemThemeSync._luma(bg) > 0.58
+            bounce_theme = "default" if is_light else "breeze-dark"
+            subprocess.run(
+                ["plasma-apply-desktoptheme", bounce_theme],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6,
+            )
+            subprocess.run(
+                ["plasma-apply-desktoptheme", "iron-obsidian"],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6,
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _ensure_gtk_css_imports(gtk_dir: Path) -> None:
+        gtk_dir.mkdir(parents=True, exist_ok=True)
+        css_p = gtk_dir / "gtk.css"
+        want = "@import 'colors.css';\n@import 'iron-active.css';\n"
+        if css_p.is_file():
+            cur = css_p.read_text(encoding="utf-8")
+            if "iron-active.css" not in cur:
+                lines = [ln for ln in cur.splitlines() if ln.strip()]
+                lines.append("@import 'iron-active.css';")
+                atomic_write(css_p, "\n".join(lines) + "\n")
+        else:
+            atomic_write(css_p, want)
+
+    @staticmethod
+    def write_gtk_css(pal: dict[str, Any], sec_acc: str, muted: str, ui_radius: int = 20) -> None:
+        bg = pal["bg"]
+        surf = pal["hover_bg"]
+        rim = pal["rim"]
+        acc = pal["accent"]
+        text = pal["text"]
+        is_light = SystemThemeSync._luma(bg) > 0.58
+        on_acc = "#1E1E38" if SystemThemeSync._luma(acc) > 0.58 else "#FFFFFF"
+        ar, ag, ab = hex_to_rgb(acc)
+        rr, rg, rb = hex_to_rgb(rim)
+        card_hover = mix_hex(surf, text, 0.06)
+        rad = max(8, min(26, int(ui_radius)))
+        btn_rad = max(6, min(20, rad - 4))
+
+        css = f"""/* Generated dynamically by Iron Studio — zero blur, zero shaders */
+@define-color accent_color {acc};
+@define-color accent_bg_color {acc};
+@define-color accent_fg_color {on_acc};
+@define-color window_bg_color {bg};
+@define-color window_fg_color {text};
+@define-color view_bg_color {bg};
+@define-color view_fg_color {text};
+@define-color headerbar_bg_color {bg};
+@define-color headerbar_fg_color {text};
+@define-color headerbar_border_color {rim};
+@define-color headerbar_backdrop_color {bg};
+@define-color sidebar_bg_color {bg};
+@define-color sidebar_fg_color {text};
+@define-color sidebar_backdrop_color {bg};
+@define-color sidebar_border_color {rim};
+@define-color card_bg_color {surf};
+@define-color card_fg_color {text};
+@define-color popover_bg_color {surf};
+@define-color popover_fg_color {text};
+@define-color dialog_bg_color {surf};
+@define-color dialog_fg_color {text};
+@define-color borders {rim};
+@define-color theme_bg_color {bg};
+@define-color theme_fg_color {text};
+@define-color theme_base_color {bg};
+@define-color theme_text_color {text};
+@define-color theme_selected_bg_color {acc};
+@define-color theme_selected_fg_color {on_acc};
+@define-color theme_unfocused_bg_color {bg};
+@define-color theme_unfocused_fg_color {muted};
+@define-color theme_unfocused_selected_bg_color rgba({ar}, {ag}, {ab}, 0.35);
+@define-color theme_unfocused_selected_fg_color {text};
+@define-color link_color {acc};
+@define-color link_visited_color {sec_acc};
+@define-color theme_button_background_normal_breeze {surf};
+@define-color theme_button_decoration_focus_breeze {acc};
+@define-color theme_button_decoration_hover_breeze {acc};
+@define-color theme_view_active_decoration_color_breeze {acc};
+@define-color theme_view_hover_decoration_color_breeze {acc};
+@define-color theme_selected_bg_color_breeze {acc};
+@define-color theme_selected_fg_color_breeze {on_acc};
+@define-color theme_bg_color_breeze {bg};
+@define-color theme_base_color_breeze {surf};
+@define-color theme_fg_color_breeze {text};
+@define-color theme_text_color_breeze {text};
+@define-color borders_breeze {rim};
+
+scale highlight,
+progressbar progress {{
+    background-color: {acc};
+}}
+scale slider {{
+    background-color: {text};
+    border: 2px solid {acc};
+}}
+switch:checked {{
+    background-color: {acc};
+}}
+switch:checked > slider {{
+    background-color: {on_acc};
+}}
+checkbutton check:checked,
+radiobutton radio:checked {{
+    background-color: {acc};
+    border-color: {acc};
+    color: {on_acc};
+}}
+list.boxed-list > row:hover {{
+    background-color: {card_hover};
+}}
+window, .background {{
+    background-color: {bg};
+    color: {text};
+}}
+popover.background, dialog {{
+    background-color: {surf};
+    color: {text};
+    border: 1px solid rgba({rr}, {rg}, {rb}, 1.0);
+    border-radius: {rad}px;
+}}
+.boxed-list, card {{
+    border-radius: {rad}px;
+}}
+button {{
+    border-radius: {btn_rad}px;
+}}
+"""
+        for gdir in (SystemThemeSync.GTK3_DIR, SystemThemeSync.GTK4_DIR):
+            atomic_write(gdir / "iron-active.css", css)
+            SystemThemeSync._ensure_gtk_css_imports(gdir)
+
+    @staticmethod
+    def apply(pal: dict[str, Any], state: dict[str, Any]) -> None:
+        sec_acc = state.get("secondary_accent") or mix_hex(pal["accent"], "#ffffff", 0.25)
+        is_light = SystemThemeSync._luma(pal["bg"]) > 0.58
+        muted = state.get("muted_color") or ("#6E655D" if is_light else "#A8A4CC")
+        ui_radius = int(state.get("ui_radius", 20))
+        colors_text = SystemThemeSync.build_kde_colors(pal, sec_acc, muted)
+        atomic_write(SystemThemeSync.IRON_SCHEME_PATH, colors_text)
+
+        # Ensure Plasma style stays on iron-obsidian and update its colors + SVGs
+        if SystemThemeSync.PLASMA_RC.is_file():
+            prc = parse_rc(SystemThemeSync.PLASMA_RC.read_text(encoding="utf-8"))
+        else:
+            prc = []
+        set_kv(prc, "[Theme]", "name", "iron-obsidian")
+        atomic_write(SystemThemeSync.PLASMA_RC, write_rc(prc))
+        SystemThemeSync._update_plasma_svgs(pal, colors_text)
+
+        # Prepare zero-blur Kvantum theme config so it activates instantly when kvantum is installed
+        want_qt = str(state.get("qt_style", "Breeze"))
+        if want_qt.lower() == "kvantum":
+            SystemThemeSync.write_kvantum_theme(pal, ui_radius)
+
+        # Sync KDE widgetStyle & Icon theme inside kdeglobals (respecting sync_kde_style toggle)
+        sync_cfg = SystemThemeSync.get_settings()
+        sync_style = bool(sync_cfg.get("sync_kde_style", True))
+        styles_avail = SystemThemeSync.detect_qt_styles()
+        icons_avail = SystemThemeSync.detect_icon_themes()
+
+        resolved_style = "Breeze"
+        if sync_style and want_qt in styles_avail and styles_avail[want_qt]:
+            resolved_style = "kvantum" if want_qt.lower() == "kvantum" else want_qt
+
+        want_icon = str(state.get("icon_theme", "") or "")
+        fallback_icon = "breeze" if is_light else "breeze-dark"
+        if fallback_icon not in icons_avail:
+            fallback_icon = "breeze-dark" if "breeze-dark" in icons_avail else "breeze"
+        resolved_icon = fallback_icon
+        if sync_style and want_icon and want_icon in icons_avail:
+            resolved_icon = want_icon
+
+        if KDEGLOBALS_RC.is_file():
+            kdg = parse_rc(KDEGLOBALS_RC.read_text(encoding="utf-8"))
+            set_kv(kdg, "[KDE]", "widgetStyle", resolved_style)
+            set_kv(kdg, "[Icons]", "Theme", resolved_icon)
+            atomic_write(KDEGLOBALS_RC, write_rc(kdg))
+
+        # Sync canonical active-profile file so open GTK4 apps live-reload
+        if state.get("active_profile"):
+            atomic_write(ACTIVE_PROFILE_FILE, str(state["active_profile"]).strip() + "\n")
+
+        # Sync GTK3 / GTK4 CSS overrides (with profile uiRadius)
+        SystemThemeSync.write_gtk_css(pal, sec_acc, muted, ui_radius)
+
+        # Apply KDE color scheme (toggle through Breeze if IronActive was already active so colors refresh!)
+        bounce_scheme = "BreezeLight" if is_light else "BreezeDark"
+        try:
+            cur = current_color_scheme()
+            if cur == "IronActive":
+                subprocess.run(["plasma-apply-colorscheme", bounce_scheme], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            subprocess.run(["plasma-apply-colorscheme", "IronActive"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            subprocess.run(["plasma-apply-colorscheme", "--accent-color", pal["accent"]], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            subprocess.run(["qdbus6", "org.kde.KGlobalSettings", "/KGlobalSettings", "org.kde.KGlobalSettings.notifyChange", "0", "0"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            subprocess.run(["qdbus6", "org.kde.KGlobalSettings", "/KGlobalSettings", "org.kde.KGlobalSettings.notifyChange", "2", "0"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            subprocess.run(["qdbus6", "org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except Exception:
+            pass
 
 
 class IronConfigEngine:
@@ -996,7 +1676,7 @@ panels().forEach(function(p) {
     p.widgets().forEach(function(w) {
       if (w.type === 'luisbocanegra.panel.colorizer') out.top_pc_id = w.id;
       if (w.type === 'org.moughit.controlcenter') out.cc_widget_id = w.id;
-      if (w.type === 'org.kde.plasma.digitalclock') out.clock_widget_id = w.id;
+      if (w.type === 'org.kde.plasma.digitalclock' || w.type === 'org.moughit.pyloncalendar') out.clock_widget_id = w.id;
     });
   }
 });
@@ -1071,11 +1751,13 @@ print(JSON.stringify(saved));
     def replace_desktop_widgets(items: list[dict[str, Any]], state: dict[str, Any]) -> None:
         theme = {
             "accentColor": state["accent_color"],
+            "secondaryAccent": state.get("secondary_accent", "#F2B8D0"),
             "surfaceColor": state.get("surface_bg", "#0b0d12"),
             "surfaceAlpha": float(state.get("surface_alpha", 0.90)),
             "rimColor": state.get("rim_color", "#cdd6f4"),
             "rimAlpha": float(state.get("rim_alpha", 0.16)) if state.get("rim_border", True) else 0.0,
             "rimWidth": int(state.get("rim_width", 1)),
+            "textColor": state.get("text_color", "#ECEBFF"),
             "fontFamily": state.get("font_family", "Adwaita Sans"),
             "modeLabel": state.get("mode_label", "Smooth Dark"),
             "clockStyle": state.get("clock_style", "stacked"),
@@ -1093,11 +1775,13 @@ items.forEach(function(it) {{
   var w = d.addWidget(it.type, it.x || 56, it.y || 84, it.w || 310, it.h || 176);
   w.currentConfigGroup = ['General'];
   w.writeConfig('accentColor', theme.accentColor);
+  w.writeConfig('secondaryAccent', theme.secondaryAccent);
   w.writeConfig('surfaceColor', theme.surfaceColor);
   w.writeConfig('surfaceAlpha', theme.surfaceAlpha);
   w.writeConfig('rimColor', theme.rimColor);
   w.writeConfig('rimAlpha', theme.rimAlpha);
   w.writeConfig('rimWidth', theme.rimWidth);
+  w.writeConfig('textColor', theme.textColor);
   w.writeConfig('fontFamily', theme.fontFamily);
   if (it.type === 'org.moughit.irondesktop') {{
     w.writeConfig('hiddenByMode', false);
@@ -1554,11 +2238,7 @@ print(String(count));
                 w["border"]["color"]["alpha"] = 0.42 if is_hi else pal["rim_alpha"]
                 w["margin"] = {"enabled": True, "side": {"top": 2, "bottom": 2, "left": 3, "right": 3}}
 
-        tgs["nativePanel"]["background"] = (
-            {"enabled": True, "opacity": 0.45, "shadow": False}
-            if want_blur
-            else {"enabled": False, "opacity": 0, "shadow": False}
-        )
+        tgs["nativePanel"]["background"] = {"enabled": False, "opacity": 0, "shadow": False}
 
         headroom = 24 if mag_on else 0
         margin_side = {"top": 0, "bottom": 0, "left": 0, "right": 0}
@@ -1595,19 +2275,21 @@ print(String(count));
             p["border"]["color"]["custom"] = pal["rim"]
             p["border"]["color"]["alpha"] = pal["rim_alpha"]
             p["margin"] = {"enabled": headroom > 0, "side": dict(margin_side)}
-        dgs["nativePanel"]["background"] = (
-            {"enabled": True, "opacity": 0.45, "shadow": False}
-            if want_blur
-            else {"enabled": False, "opacity": 0, "shadow": False}
-        )
+        dgs["nativePanel"]["background"] = {"enabled": False, "opacity": 0, "shadow": False}
         return td, dd
 
     @staticmethod
     def apply_kwin_blur(want_blur: bool) -> None:
         kw_secs = parse_rc(KWIN_RC.read_text(encoding="utf-8")) if KWIN_RC.is_file() else []
         set_kv(kw_secs, "[Plugins]", "blurEnabled", "true" if want_blur else "false")
+        set_kv(kw_secs, "[Plugins]", "contrastEnabled", "false")
+        set_kv(kw_secs, "[Plugins]", "translucencyEnabled", "false")
+        if want_blur:
+            set_kv(kw_secs, "[Effect-blur]", "BlurStrength", "4")
+            set_kv(kw_secs, "[Effect-blur]", "NoiseStrength", "0")
         atomic_write(KWIN_RC, write_rc(kw_secs))
         try:
+            subprocess.run(["qdbus6", "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.unloadEffect", "contrast"], check=False, timeout=4)
             if want_blur:
                 subprocess.run(["qdbus6", "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.loadEffect", "blur"], check=False, timeout=4)
             else:
@@ -1660,10 +2342,15 @@ print(String(count));
         cur_ids = [x for x in cur_order.split(";") if x]
         want_title = bool(state["show_app_title"])
         want_menu = bool(state["show_global_menu"])
+        want_clock_left = bool(state.get("clock_left", False))
+        expected_order = (
+            [str(clk_wid), "230", str(l_wid), "233", str(cc_wid), str(top_pc_id)]
+            if want_clock_left
+            else ([str(l_wid), "263"] + (["261"] if want_title else []) + (["262"] if want_menu else []) + ["230", "233", str(cc_wid), "260", str(clk_wid), str(top_pc_id)])
+        )
         need_restart = (
             cur_launcher != want_launcher
-            or ("261" in cur_ids) != want_title
-            or ("262" in cur_ids) != want_menu
+            or cur_ids != expected_order
         )
 
         td, dd = IronConfigEngine._build_pc_settings(state, pal)
@@ -1673,35 +2360,9 @@ print(String(count));
         dock_gs_str = json.dumps(dd["globalSettings"], separators=(",", ":"))
 
         if not skip_colorscheme:
-            subprocess.run(["plasma-apply-colorscheme", "--accent-color", pal["accent"]], check=False)
-        try:
-            _theme_colors = Path.home() / ".local/share/plasma/desktoptheme/iron-obsidian/colors"
-            if _theme_colors.is_file():
-                _ar, _ag, _ab = hex_to_rgb(pal["accent"])
-                _astr = f"{_ar},{_ag},{_ab}"
-                _sr = int(round(21 * 0.84 + _ar * 0.16))
-                _sg = int(round(26 * 0.84 + _ag * 0.16))
-                _sb = int(round(34 * 0.84 + _ab * 0.16))
-                _ar2 = int(round(21 * 0.78 + _ar * 0.22))
-                _ag2 = int(round(26 * 0.78 + _ag * 0.22))
-                _ab2 = int(round(34 * 0.78 + _ab * 0.22))
-                _sec = None
-                _out_lines = []
-                for _ln in _theme_colors.read_text(encoding="utf-8").splitlines():
-                    if _ln.startswith("["):
-                        _sec = _ln.strip()
-                    elif _ln.startswith(("DecorationFocus=", "DecorationHover=", "ForegroundLink=")):
-                        _ln = _ln.split("=", 1)[0] + "=" + _astr
-                    elif _ln.startswith("ForegroundActive=") and _sec != "[Colors:Selection]":
-                        _ln = "ForegroundActive=" + _astr
-                    elif _sec == "[Colors:Selection]" and _ln.startswith("BackgroundNormal="):
-                        _ln = f"BackgroundNormal={_sr},{_sg},{_sb}"
-                    elif _sec == "[Colors:Selection]" and _ln.startswith("BackgroundAlternate="):
-                        _ln = f"BackgroundAlternate={_ar2},{_ag2},{_ab2}"
-                    _out_lines.append(_ln)
-                _theme_colors.write_text("\n".join(_out_lines) + "\n", encoding="utf-8")
-        except Exception:
-            pass
+            SystemThemeSync.apply(pal, state)
+        else:
+            SystemThemeSync.write_gtk_css(pal, state.get("secondary_accent") or pal["accent"], state.get("muted_color") or "#A8A4CC")
 
         IronConfigEngine.apply_kwin_blur(bool(state.get("kwin_blur", False)))
 
@@ -1729,6 +2390,11 @@ print(String(count));
         rim_alpha = float(pal["rim_alpha"]) if state.get("rim_border", True) else 0.0
         rim_w = int(pal.get("rim_width", 1))
         desk_radius = max(12, min(28, int(state.get("dock_radius", 24))))
+        sec_acc = state.get("secondary_accent", mix_hex(pal["accent"], "#ffffff", 0.25))
+        muted_col = state.get("muted_color", "#A8A4CC")
+        di_theme = str(state.get("di_theme", "") or "")
+        pylon_lnch_js = "true" if state.get("dock_show_pylon_launcher", False) else "false"
+        di_theme_js = f"w.writeConfig('themePreset', {json.dumps(di_theme)});" if di_theme else ""
 
         live_script = f"""
 var topP = panelById({top_id});
@@ -1745,26 +2411,65 @@ if (topP) {{
   if (cc) {{
     cc.currentConfigGroup = ['General'];
     cc.writeConfig('accentColor', {json.dumps(pal["accent"])});
+    cc.writeConfig('secondaryAccent', {json.dumps(sec_acc)});
     cc.writeConfig('surfaceColor', {json.dumps(pal["bg"])});
+    cc.writeConfig('surfaceElevated', {json.dumps(pal["hover_bg"])});
     cc.writeConfig('surfaceAlpha', {round(min(0.98, surf_alpha + 0.02), 2)});
     cc.writeConfig('rimColor', {json.dumps(pal["rim"])});
     cc.writeConfig('rimAlpha', {rim_alpha});
     cc.writeConfig('rimWidth', {rim_w});
+    cc.writeConfig('textColor', {json.dumps(pal["text"])});
+    cc.writeConfig('mutedColor', {json.dumps(muted_col)});
     cc.writeConfig('cornerRadius', {desk_radius});
     cc.writeConfig('fontFamily', {json.dumps(font_fam)});
     cc.writeConfig('accentIcon', {cc_acc_icon});
   }}
+  var lnch = topP.widgetById({l_wid});
+  if (lnch && lnch.type === 'org.moughit.launcher') {{
+    lnch.currentConfigGroup = ['General'];
+    lnch.writeConfig('accentColor', {json.dumps(pal["accent"])});
+    lnch.writeConfig('secondaryAccent', {json.dumps(sec_acc)});
+    lnch.writeConfig('surfaceColor', {json.dumps(pal["bg"])});
+    lnch.writeConfig('surfaceElevated', {json.dumps(pal["hover_bg"])});
+    lnch.writeConfig('rimColor', {json.dumps(pal["rim"])});
+    lnch.writeConfig('textColor', {json.dumps(pal["text"])});
+    lnch.writeConfig('mutedColor', {json.dumps(muted_col)});
+  }}
+  var actw = topP.widgetById(233);
+  if (actw && actw.type === 'org.moughit.activeapps') {{
+    actw.currentConfigGroup = ['General'];
+    actw.writeConfig('accentColor', {json.dumps(pal["accent"])});
+    actw.writeConfig('secondaryAccent', {json.dumps(sec_acc)});
+    actw.writeConfig('surfaceColor', {json.dumps(pal["bg"])});
+    actw.writeConfig('surfaceElevated', {json.dumps(pal["hover_bg"])});
+    actw.writeConfig('rimColor', {json.dumps(pal["rim"])});
+    actw.writeConfig('textColor', {json.dumps(pal["text"])});
+    actw.writeConfig('mutedColor', {json.dumps(muted_col)});
+  }}
   var clk = topP.widgetById({clk_wid});
   if (clk) {{
-    clk.currentConfigGroup = ['Appearance'];
-    clk.writeConfig('autoFontAndSize', false);
-    clk.writeConfig('fontFamily', {json.dumps(font_fam)});
-    clk.writeConfig('fontSize', {clk_fs});
-    clk.writeConfig('fontWeight', {clk_fw});
-    clk.writeConfig('customDateFormat', {json.dumps(clk_fmt)});
-    clk.writeConfig('dateDisplayFormat', 'BesideTime');
-    clk.writeConfig('dateFormat', 'custom');
-    clk.writeConfig('use24hFormat', 2);
+    if (clk.type === 'org.moughit.pyloncalendar') {{
+      clk.currentConfigGroup = ['General'];
+      clk.writeConfig('accentColor', {json.dumps(pal["accent"])});
+      clk.writeConfig('secondaryAccent', {json.dumps(sec_acc)});
+      clk.writeConfig('surfaceColor', {json.dumps(pal["bg"])});
+      clk.writeConfig('surfaceElevated', {json.dumps(pal["hover_bg"])});
+      clk.writeConfig('rimColor', {json.dumps(pal["rim"])});
+      clk.writeConfig('textColor', {json.dumps(pal["text"])});
+      clk.writeConfig('mutedColor', {json.dumps(muted_col)});
+      clk.writeConfig('fontFamily', {json.dumps(font_fam)});
+      clk.writeConfig('cornerRadius', {max(18, min(28, int(state.get("ui_radius", 24))))});
+    }} else {{
+      clk.currentConfigGroup = ['Appearance'];
+      clk.writeConfig('autoFontAndSize', false);
+      clk.writeConfig('fontFamily', {json.dumps(font_fam)});
+      clk.writeConfig('fontSize', {clk_fs});
+      clk.writeConfig('fontWeight', {clk_fw});
+      clk.writeConfig('customDateFormat', {json.dumps(clk_fmt)});
+      clk.writeConfig('dateDisplayFormat', 'BesideTime');
+      clk.writeConfig('dateFormat', 'custom');
+      clk.writeConfig('use24hFormat', 2);
+    }}
   }}
 }}
 var dockP = panelById({dock_id});
@@ -1786,9 +2491,12 @@ if (dockP) {{
     dw.writeConfig('magnificationEnabled', {mag_js});
     dw.writeConfig('bounceEnabled', {bnc_js});
     dw.writeConfig('accentColor', {json.dumps(pal["accent"])});
+    dw.writeConfig('secondaryAccent', {json.dumps(sec_acc)});
+    dw.writeConfig('surfaceColor', {json.dumps(pal["bg"])});
     dw.writeConfig('showSeparator', {sep_js});
     dw.writeConfig('indicatorStyle', {json.dumps(ind_style)});
     dw.writeConfig('hoverHighlight', {hh_js});
+    dw.writeConfig('showPylonLauncher', {pylon_lnch_js});
   }}
 }}
 desktops().forEach(function(d) {{
@@ -1797,11 +2505,15 @@ desktops().forEach(function(d) {{
       w.currentConfigGroup = ['General'];
       w.writeConfig('hideWhenIdle', {di_idle_js});
       w.writeConfig('islandTransparency', {di_trans});
+      {di_theme_js}
     }} else if (w.type.indexOf('org.moughit.') === 0 && w.type !== 'org.moughit.rajacard') {{
       w.currentConfigGroup = ['General'];
       w.writeConfig('accentColor', {json.dumps(pal["accent"])});
+      w.writeConfig('secondaryAccent', {json.dumps(sec_acc)});
       w.writeConfig('surfaceColor', {json.dumps(pal["bg"])});
       w.writeConfig('rimColor', {json.dumps(pal["rim"])});
+      w.writeConfig('textColor', {json.dumps(pal["text"])});
+      w.writeConfig('mutedColor', {json.dumps(muted_col)});
       if (w.readConfig('surfaceMode', 'glossy') !== 'transparent') {{
         w.writeConfig('surfaceAlpha', {round(surf_alpha, 2)});
       }}
@@ -1826,12 +2538,7 @@ print('LIVE_OK');
                 IronConfigEngine.restore_desktop_widgets(state)
 
         if need_restart:
-            order_parts = [str(l_wid), "263"]
-            if want_title:
-                order_parts.append("261")
-            if want_menu:
-                order_parts.append("262")
-            order_parts.extend(["230", "233", str(cc_wid), "260", str(clk_wid), str(top_pc_id)])
+            order_parts = list(expected_order)
             helper_py = f"""
 import os, subprocess, time
 from pathlib import Path
@@ -2215,6 +2922,24 @@ def draw_lockscreen_preview(area: Any, ctx: Any, width: int, height: int, cfg: d
             ctx.move_to(lx, height * 0.54)
             ctx.show_text("Good evening, Moughit — resume session.")
         draw_pwd_pill(cx, height * 0.74, 174, False)
+    elif preset == "pylon-rounded":
+        ctext("10", cx, height * 0.28, 48 * sc, True, (0.96, 0.97, 1.0, 1.0), True)
+        ctext("08", cx, height * 0.28 + 38 * sc, 48 * sc, True, (arf, agf, abf, 0.98), True)
+        ctext("THU, 7 JAN", cx, height * 0.62, 7.6 * sc, True, (0.92, 0.92, 1.0, 0.85))
+        draw_pwd_pill(cx, height * 0.78, 152, False)
+    elif preset == "pylon-editorial":
+        ctx.select_font_face("Noto Serif", cairo.FONT_SLANT_ITALIC, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(46 * sc)
+        ctx.set_source_rgba(arf, agf, abf, 0.96)
+        te1 = ctx.text_extents("10")
+        ctx.move_to(cx - te1.width / 2.0, height * 0.28)
+        ctx.show_text("10")
+        ctx.set_source_rgba(min(1.0, arf + 0.10), min(1.0, agf + 0.10), min(1.0, abf + 0.10), 1.0)
+        te2 = ctx.text_extents("08")
+        ctx.move_to(cx - te2.width / 2.0, height * 0.28 + 36 * sc)
+        ctx.show_text("08")
+        ctext("THURSDAY, 7 JANUARY", cx, height * 0.62, 7.2 * sc, True, (0.92, 0.92, 1.0, 0.82))
+        draw_pwd_pill(cx, height * 0.78, 152, False)
     else:  # one
         ctext("19:37  ·  TUE 29 DEC", cx, height * 0.34, 28 * sc, True, (0.96, 0.97, 1.0, 1.0), True)
         if greeting:
@@ -2292,6 +3017,20 @@ def draw_profile_preview(area: Any, ctx: Any, width: int, height: int, profile: 
             ctx.curve_to(width * 0.32, height * (y0 - 0.14), width * 0.68, height * (y0 + 0.08), width, height * (y0 - 0.06))
             ctx.line_to(width, height); ctx.line_to(0, height); ctx.close_path()
             ctx.set_source_rgba(*hex_rgb_f(mix_hex(surf_bg, accent, w_mix)), a); ctx.fill()
+    elif pid.startswith("pylon-"):
+        g = cairo.LinearGradient(0, 0, width, height)
+        g.add_color_stop_rgb(0, *hex_rgb_f(surf_bg))
+        g.add_color_stop_rgb(1, *hex_rgb_f(mix_hex(surf_bg, accent, 0.18)))
+        ctx.set_source(g); ctx.paint()
+        cx, cy, R = width * 0.50, height * 0.50, 20.0
+        ctx.new_path()
+        for i in range(97):
+            t = (i / 96.0) * math.tau
+            r = R * (0.91 + 0.09 * math.cos(12 * t))
+            x, y = cx + r * math.cos(t), cy + r * math.sin(t)
+            ctx.move_to(x, y) if i == 0 else ctx.line_to(x, y)
+        ctx.close_path()
+        ctx.set_source_rgba(*hex_rgb_f(accent), 0.92); ctx.fill()
     else:
         g = cairo.LinearGradient(0, 0, width, height)
         g.add_color_stop_rgb(0, *hex_rgb_f("#12090d"))
@@ -2405,47 +3144,57 @@ def draw_profile_preview(area: Any, ctx: Any, width: int, height: int, profile: 
     ctx.stroke()
 
 
-def make_css(accent: str) -> str:
+def make_css(accent: str, pal: dict[str, Any] | None = None) -> str:
     r, g, b = hex_to_rgb(accent)
+    bg = (pal or {}).get("bg", "#1E1E38")
+    surf = (pal or {}).get("hover_bg", "#262646")
+    rim = (pal or {}).get("rim", "#383861")
+    text = (pal or {}).get("text", "#ECEBFF")
+    muted = (pal or {}).get("muted", "#A8A4CC")
+    is_light = SystemThemeSync._luma(bg) > 0.58
+    on_acc = "#1E1E38" if SystemThemeSync._luma(accent) > 0.58 else "#FFFFFF"
+    rr, rg, rb = hex_to_rgb(rim)
+    tr, tg, tb = hex_to_rgb(text)
+    sidebar_bg = mix_hex(bg, "#000000" if not is_light else "#d8d0c6", 0.06)
     return f"""
     * {{
         text-shadow: none;
     }}
     window, .background {{
-        background-color: #0b0d12;
-        color: #cdd6f4;
+        background-color: {bg};
+        color: {text};
     }}
     .navigation-sidebar, .iron-sidebar {{
-        background-color: #0e1017;
-        border-right: 1px solid rgba(205, 214, 244, 0.10);
+        background-color: {sidebar_bg};
+        border-right: 1px solid rgba({rr}, {rg}, {rb}, 0.90);
     }}
     headerbar {{
-        background-color: #0b0d12;
-        border-bottom: 1px solid rgba(205, 214, 244, 0.08);
+        background-color: {bg};
+        border-bottom: 1px solid rgba({rr}, {rg}, {rb}, 0.80);
         box-shadow: none;
     }}
     .boxed-list, list.boxed-list > row {{
-        background-color: #151821;
-        border-color: rgba(205, 214, 244, 0.10);
+        background-color: {surf};
+        border-color: rgba({rr}, {rg}, {rb}, 0.85);
     }}
     .iron-card {{
-        background-color: #151821;
-        border: 1px solid rgba(205, 214, 244, 0.10);
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.85);
         border-radius: 14px;
         padding: 9px 11px;
         box-shadow: none;
     }}
     .iron-card-active {{
-        background-color: rgba({r}, {g}, {b}, 0.12);
+        background-color: rgba({r}, {g}, {b}, 0.14);
         border: 1.5px solid {accent};
         border-radius: 14px;
         padding: 9px 11px;
         box-shadow: none;
     }}
     .iron-mode-btn {{
-        background-color: #151821;
-        border: 1px solid rgba(205, 214, 244, 0.10);
-        color: #cdd6f4;
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.85);
+        color: {text};
         border-radius: 12px;
         padding: 6px 16px;
         font-weight: 600;
@@ -2454,7 +3203,7 @@ def make_css(accent: str) -> str:
     .iron-mode-btn-active {{
         background-color: {accent};
         border: 1px solid {accent};
-        color: #0b0d12;
+        color: {on_acc};
         border-radius: 12px;
         padding: 6px 16px;
         font-weight: 700;
@@ -2462,47 +3211,47 @@ def make_css(accent: str) -> str:
     }}
     .iron-badge {{
         background-color: {accent};
-        color: #0b0d12;
+        color: {on_acc};
         font-weight: 700;
         font-size: 11px;
         border-radius: 999px;
         padding: 2px 9px;
     }}
     .iron-tag {{
-        background-color: rgba(205, 214, 244, 0.07);
-        color: #b7c0d8;
+        background-color: rgba({tr}, {tg}, {tb}, 0.08);
+        color: {muted};
         font-size: 11px;
         border-radius: 8px;
         padding: 2px 7px;
     }}
     .iron-footer {{
-        background-color: #0e1017;
-        border-top: 1px solid rgba(205, 214, 244, 0.10);
+        background-color: {sidebar_bg};
+        border-top: 1px solid rgba({rr}, {rg}, {rb}, 0.90);
         padding: 10px 18px;
     }}
     .iron-apply-btn {{
         background-color: {accent};
-        color: #0b0d12;
+        color: {on_acc};
         font-weight: 700;
         border-radius: 12px;
         padding: 6px 20px;
         box-shadow: none;
     }}
     .iron-apply-btn:disabled {{
-        background-color: #1a1e29;
-        color: #6c7388;
-        border: 1px solid rgba(205, 214, 244, 0.08);
+        background-color: {surf};
+        color: {muted};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.65);
     }}
     .iron-revert-bar {{
-        background-color: #141824;
+        background-color: {surf};
         border: 1.5px solid {accent};
         border-radius: 16px;
         padding: 14px 18px;
     }}
     .iron-value-badge {{
-        background-color: rgba(205, 214, 244, 0.08);
-        border: 1px solid rgba(205, 214, 244, 0.14);
-        color: #e6ecff;
+        background-color: rgba({tr}, {tg}, {tb}, 0.09);
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.85);
+        color: {text};
         font-size: 12px;
         font-weight: 600;
         font-variant-numeric: tabular-nums;
@@ -2511,9 +3260,9 @@ def make_css(accent: str) -> str:
         min-width: 54px;
     }}
     .iron-unit-pill {{
-        background-color: rgba(205, 214, 244, 0.06);
-        border: 1px solid rgba(205, 214, 244, 0.12);
-        color: #a6b0cc;
+        background-color: rgba({tr}, {tg}, {tb}, 0.07);
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.70);
+        color: {muted};
         font-size: 11px;
         font-weight: 600;
         font-variant-numeric: tabular-nums;
@@ -2535,31 +3284,31 @@ def make_css(accent: str) -> str:
     banner.iron-banner-info > revealer > widget {{
         background-color: rgba({r}, {g}, {b}, 0.16);
         border-bottom: 1px solid {accent};
-        color: #eef2ff;
+        color: {text};
         font-weight: 600;
     }}
     banner.iron-banner-info button {{
         background-color: {accent};
-        color: #0b0d12;
+        color: {on_acc};
         font-weight: 700;
         border-radius: 10px;
     }}
     banner.iron-banner-ok > revealer > widget {{
-        background-color: #12261e;
-        border-bottom: 1px solid #a6e3a1;
-        color: #e6ffed;
+        background-color: rgba({r}, {g}, {b}, 0.14);
+        border-bottom: 1px solid {accent};
+        color: {text};
         font-weight: 600;
     }}
     banner.iron-banner-ok button {{
-        background-color: rgba(166, 227, 161, 0.18);
-        color: #e6ffed;
-        border: 1px solid rgba(166, 227, 161, 0.45);
+        background-color: rgba({r}, {g}, {b}, 0.22);
+        color: {text};
+        border: 1px solid {accent};
         font-weight: 600;
         border-radius: 10px;
     }}
     dialog, popover.background {{
-        background-color: #141821;
-        color: #eef2ff;
+        background-color: {surf};
+        color: {text};
     }}
     button.destructive-action {{
         background-color: #e05263;
@@ -2571,9 +3320,45 @@ def make_css(accent: str) -> str:
     button.destructive-action:hover {{
         background-color: #f06575;
     }}
+    switch > slider {{
+        transition: all 180ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    }}
+    switch:active > slider {{
+        min-width: 26px;
+        border-radius: 999px;
+    }}
+    button.iron-apply-btn, button.iron-magnetic {{
+        transition: all 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    progressbar.iron-inline-progress trough {{
+        background-color: rgba({tr}, {tg}, {tb}, 0.12);
+        border-radius: 999px;
+        min-height: 4px;
+    }}
+    progressbar.iron-inline-progress progress {{
+        background-color: {accent};
+        border-radius: 999px;
+        min-height: 4px;
+    }}
+    button.iron-hold-btn {{
+        background-color: rgba(224, 82, 99, 0.18);
+        color: #ffd7dc;
+        border: 1px solid rgba(224, 82, 99, 0.55);
+        font-weight: 700;
+        border-radius: 10px;
+        padding: 4px 12px;
+        box-shadow: none;
+    }}
+    button.iron-hold-btn:hover {{
+        background-color: rgba(224, 82, 99, 0.30);
+    }}
+    .iron-hold-fill {{
+        background-color: #e05263;
+        border-radius: 9px;
+    }}
     .iron-warn {{ color: #fab387; }}
-    .iron-ok {{ color: #a6e3a1; font-weight: 600; }}
-    .iron-dim {{ color: #9aa3bd; font-size: 12px; }}
+    .iron-ok {{ color: {accent}; font-weight: 600; }}
+    .iron-dim {{ color: {muted}; font-size: 12px; }}
     """
 
 
@@ -2599,8 +3384,10 @@ def run_confirm_revert_window(prev_profile: str, prev_mode: str, prev_dnd: bool,
             Adw.Application.do_startup(self)
             Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
             st = IronConfigEngine.read_state()
+            pal = IronConfigEngine.compute_palette(st)
+            pal["muted"] = st.get("muted_color", "#A8A4CC")
             cp = Gtk.CssProvider()
-            cp.load_from_string(make_css(st["accent_color"]))
+            cp.load_from_string(make_css(st["accent_color"], pal))
             Gtk.StyleContext.add_provider_for_display(
                 Gdk.Display.get_default(), cp, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             )
@@ -2789,6 +3576,24 @@ def main() -> int:
         print(json.dumps(st, indent=2))
         return 0
 
+    if "--legacy-gui" not in sys.argv:
+        _tab_map = {
+            "profiles": "wallpaper",
+            "dock": "desktop-dock",
+            "topbar": "desktop-dock",
+            "widgets": "desktop-dock",
+            "lockscreen": "lockscreen",
+            "safety": "system",
+        }
+        _sec = "wallpaper"
+        if "--tab" in sys.argv:
+            _ti = sys.argv.index("--tab")
+            if _ti + 1 < len(sys.argv):
+                _sec = _tab_map.get(sys.argv[_ti + 1].strip().lower(), "wallpaper")
+        _target = Path.home() / ".local/bin/iron-settings"
+        if _target.is_file():
+            os.execv(str(_target), [str(_target), "--section", _sec])
+
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
@@ -2899,7 +3704,17 @@ def main() -> int:
                 Gtk.StyleContext.add_provider_for_display(
                     Gdk.Display.get_default(), self.css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
                 )
-            self.css_provider.load_from_string(make_css(accent))
+            pal = IronConfigEngine.compute_palette(self.state)
+            try:
+                p = ProfileManager.load_profile(self.active_profile)
+                pal["bg"] = p.get("surface_bg", pal["bg"])
+                pal["hover_bg"] = p.get("hover_bg", pal["hover_bg"])
+                pal["rim"] = p.get("rim_color", pal["rim"])
+                pal["text"] = p.get("text_color", pal["text"])
+                pal["muted"] = p.get("muted_color", "#A8A4CC")
+            except Exception:
+                pal["muted"] = "#A8A4CC"
+            self.css_provider.load_from_string(make_css(accent, pal))
 
         def do_startup(self) -> None:
             Adw.Application.do_startup(self)
@@ -3048,6 +3863,7 @@ def main() -> int:
 
             stack = Gtk.Stack()
             stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            stack.set_transition_duration(220)
             stack.set_hexpand(True)
             stack.set_vexpand(True)
             self.stack = stack
@@ -3093,11 +3909,146 @@ def main() -> int:
             apply_btn.add_css_class("iron-apply-btn")
             apply_btn.set_sensitive(False)
             apply_btn.connect("clicked", self._on_apply)
+            self._attach_magnetic(apply_btn)
             self.apply_btn = apply_btn
             footer.append(apply_btn)
 
             self._refresh_notice_banner()
+            self._profile_sig = self._active_profile_sig()
+            GLib.timeout_add(1500, self._check_external_profile_change)
             self.win.present()
+
+        @staticmethod
+        def _active_profile_sig() -> tuple[int, int, str]:
+            try:
+                if ACTIVE_PROFILE_FILE.is_file():
+                    st = ACTIVE_PROFILE_FILE.stat()
+                    return (st.st_mtime_ns, st.st_size, ACTIVE_PROFILE_FILE.read_text(encoding="utf-8").strip())
+            except Exception:
+                pass
+            return (0, 0, "")
+
+        def _check_external_profile_change(self) -> bool:
+            if not self.win or not self.win.get_visible():
+                return True
+            if self._switching or self._revert_active:
+                return True
+            sig = self._active_profile_sig()
+            if sig != getattr(self, "_profile_sig", None) and sig[2]:
+                self._profile_sig = sig
+                if sig[2] != self.active_profile:
+                    self.active_profile = sig[2]
+                    self.state = IronConfigEngine.read_state()
+                    self._saved_state = copy.deepcopy(self.state)
+                    self._sync_ui_from_state()
+            return True
+
+        def _attach_magnetic(self, widget: Gtk.Widget) -> None:
+            """Subtle hover pull toward cursor using pure margins (zero shaders/blur)."""
+            motion = Gtk.EventControllerMotion()
+
+            def on_motion(_c: Gtk.EventControllerMotion, x: float, _y: float) -> None:
+                w = max(1.0, float(widget.get_width()))
+                dx = max(-1.0, min(1.0, (x / w - 0.5) * 2.0))
+                shift = int(round(dx * 3))
+                widget.set_margin_start(max(0, shift))
+                widget.set_margin_end(max(0, -shift))
+
+            def on_leave(_c: Gtk.EventControllerMotion) -> None:
+                widget.set_margin_start(0)
+                widget.set_margin_end(0)
+
+            motion.connect("motion", on_motion)
+            motion.connect("leave", on_leave)
+            widget.add_controller(motion)
+
+        def _make_progress_button(self, label: str, on_click: Any) -> tuple[Gtk.Button, Any]:
+            """Button that morphs inline into a smooth progress bar while an async task runs."""
+            btn = Gtk.Button()
+            btn.add_css_class("iron-apply-btn")
+            st = Gtk.Stack()
+            st.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            st.set_transition_duration(160)
+            lbl = Gtk.Label(label=label)
+            pbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+            pbar = Gtk.ProgressBar()
+            pbar.add_css_class("iron-inline-progress")
+            pbar.set_size_request(76, -1)
+            pbar.set_valign(Gtk.Align.CENTER)
+            plbl = Gtk.Label(label="Working…")
+            pbox.append(pbar)
+            pbox.append(plbl)
+            st.add_named(lbl, "idle")
+            st.add_named(pbox, "busy")
+            st.set_visible_child_name("idle")
+            btn.set_child(st)
+            pulse_id = {"id": 0}
+
+            def set_busy(busy: bool, text: str = "Working…") -> None:
+                if busy:
+                    plbl.set_text(text)
+                    btn.set_sensitive(False)
+                    st.set_visible_child_name("busy")
+                    if not pulse_id["id"]:
+                        pulse_id["id"] = GLib.timeout_add(70, lambda: (pbar.pulse(), True)[1])
+                else:
+                    if pulse_id["id"]:
+                        GLib.source_remove(pulse_id["id"])
+                        pulse_id["id"] = 0
+                    st.set_visible_child_name("idle")
+                    btn.set_sensitive(True)
+
+            btn.connect("clicked", on_click)
+            self._attach_magnetic(btn)
+            return btn, set_busy
+
+        def _make_hold_confirm_button(self, label: str, hold_ms: int, on_confirmed: Any) -> Gtk.Widget:
+            """Hold-to-confirm destructive button with inline left-to-right fill progress."""
+            overlay = Gtk.Overlay()
+            btn = Gtk.Button()
+            btn.add_css_class("iron-hold-btn")
+            lbl = Gtk.Label(label=label)
+            btn.set_child(lbl)
+            overlay.set_child(btn)
+
+            fill = Gtk.ProgressBar()
+            fill.add_css_class("iron-inline-progress")
+            fill.set_halign(Gtk.Align.FILL)
+            fill.set_valign(Gtk.Align.END)
+            fill.set_fraction(0.0)
+            fill.set_can_target(False)
+            overlay.add_overlay(fill)
+
+            state = {"timer": 0, "elapsed": 0, "fired": False}
+
+            def reset_hold() -> None:
+                if state["timer"]:
+                    GLib.source_remove(state["timer"])
+                    state["timer"] = 0
+                state["elapsed"] = 0
+                state["fired"] = False
+                fill.set_fraction(0.0)
+                lbl.set_text(label)
+
+            def tick() -> bool:
+                state["elapsed"] += 30
+                frac = min(1.0, state["elapsed"] / float(hold_ms))
+                fill.set_fraction(frac)
+                if frac >= 1.0 and not state["fired"]:
+                    state["fired"] = True
+                    state["timer"] = 0
+                    lbl.set_text("Done")
+                    GLib.timeout_add(250, lambda: (reset_hold(), False)[1])
+                    on_confirmed()
+                    return False
+                return True
+
+            gest = Gtk.GestureClick()
+            gest.connect("pressed", lambda *_: (reset_hold(), lbl.set_text("Hold…"), state.__setitem__("timer", GLib.timeout_add(30, tick))))
+            gest.connect("released", lambda *_: (None if state["fired"] else reset_hold()))
+            gest.connect("stopped", lambda *_: (None if state["fired"] else reset_hold()))
+            btn.add_controller(gest)
+            return overlay
 
         def _wrap_page(self, child: Gtk.Widget, max_w: int = 740) -> Gtk.ScrolledWindow:
             sw = Gtk.ScrolledWindow()
@@ -3218,12 +4169,15 @@ def main() -> int:
                 btn.set_hexpand(True)
                 if not is_active:
                     btn.add_css_class("iron-apply-btn")
+                    self._attach_magnetic(btn)
                 btn.connect("clicked", self._on_switch_profile, prof["id"])
                 btn_row.append(btn)
                 if prof["id"] not in BUILTIN_ORDER and not is_active:
-                    del_btn = Gtk.Button(label="Delete")
-                    del_btn.add_css_class("destructive-action")
-                    del_btn.connect("clicked", lambda _b, p=prof: self._confirm_delete_profile(p))
+                    del_btn = self._make_hold_confirm_button(
+                        "Hold: Delete",
+                        800,
+                        lambda p=prof: self._confirm_delete_profile(p),
+                    )
                     btn_row.append(del_btn)
                 card.append(btn_row)
 
@@ -3843,20 +4797,68 @@ def main() -> int:
                 dlg.connect("response", on_resp)
                 dlg.present(self.win)
 
-            reset_btn = Gtk.Button(label="Reset to Stock Plasma")
-            reset_btn.add_css_class("destructive-action")
-            reset_btn.connect("clicked", _on_reset_lock)
+            def _execute_reset_lock() -> None:
+                try:
+                    LockScreenManager.reset_to_stock()
+                    active_badge.set_text("Stock Plasma Locker")
+                    active_badge.remove_css_class("iron-ok")
+                    active_badge.add_css_class("iron-tag")
+                    self._transient_banner_msg = "Lock Screen reset to stock Plasma"
+                    self._refresh_notice_banner()
+                    self.toast("Restored stock Plasma lock screen")
+                except Exception as exc:
+                    self.show_error_dialog("Reset Failed", str(exc))
+
+            reset_btn = self._make_hold_confirm_button("Hold: Reset Stock", 850, _execute_reset_lock)
 
             test_btn = Gtk.Button(label="Test Preview")
             test_btn.connect("clicked", _on_test_lock)
 
+            sddm_btn_ref: dict[str, Any] = {"set_busy": None}
+
+            def _on_sync_sddm(_b: Gtk.Button) -> None:
+                if not SYNC_SDDM_BIN.is_file():
+                    self.show_error_dialog("Sync Script Missing", f"Missing {SYNC_SDDM_BIN}")
+                    return
+                if sddm_btn_ref["set_busy"]:
+                    sddm_btn_ref["set_busy"](True, "Syncing…")
+
+                def worker() -> None:
+                    err = ""
+                    try:
+                        r = subprocess.run([str(SYNC_SDDM_BIN)], capture_output=True, text=True, timeout=60)
+                        if r.returncode != 0:
+                            err = (r.stderr or r.stdout or "Sync canceled or failed").strip()
+                    except Exception as exc:
+                        err = str(exc)
+
+                    def done() -> bool:
+                        if sddm_btn_ref["set_busy"]:
+                            sddm_btn_ref["set_busy"](False)
+                        if err:
+                            self.show_error_dialog("SDDM Sync Failed", err)
+                        else:
+                            self._transient_banner_msg = "Synced Iron Lock & palette to SDDM login screen"
+                            self._refresh_notice_banner()
+                            self.toast("Synced to SDDM login screen!")
+                        return False
+
+                    GLib.idle_add(done)
+
+                threading.Thread(target=worker, daemon=True).start()
+
+            sync_sddm_btn, set_sddm_busy = self._make_progress_button("Sync to Login Screen", _on_sync_sddm)
+            sddm_btn_ref["set_busy"] = set_sddm_busy
+
             apply_lock_btn = Gtk.Button(label="Apply Lock Screen")
             apply_lock_btn.add_css_class("iron-apply-btn")
+            self._attach_magnetic(apply_lock_btn)
             apply_lock_btn.connect("clicked", _on_apply_lock)
 
             act_row.append(reset_btn)
             act_row.append(Gtk.Box(hexpand=True))
             act_row.append(test_btn)
+            act_row.append(sync_sddm_btn)
             act_row.append(apply_lock_btn)
             box.append(act_row)
 

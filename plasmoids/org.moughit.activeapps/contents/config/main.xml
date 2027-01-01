@@ -8,5 +8,26 @@
     <entry name="weatherCity" type="String">
       <default>Kenitra</default>
     </entry>
+    <entry name="surfaceColor" type="String">
+      <default>#1E1E38</default>
+    </entry>
+    <entry name="surfaceElevated" type="String">
+      <default>#262646</default>
+    </entry>
+    <entry name="rimColor" type="String">
+      <default>#383861</default>
+    </entry>
+    <entry name="accentColor" type="String">
+      <default>#B8B4F2</default>
+    </entry>
+    <entry name="secondaryAccent" type="String">
+      <default>#F2B8D0</default>
+    </entry>
+    <entry name="textColor" type="String">
+      <default>#ECEBFF</default>
+    </entry>
+    <entry name="mutedColor" type="String">
+      <default>#A8A4CC</default>
+    </entry>
   </group>
 </kcfg>

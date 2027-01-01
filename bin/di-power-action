@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ACTION="${1:-shutdown}"
+SECS="${2:-10}"
+
+case "$ACTION" in
+    shutdown|reboot|logout|cancel) ;;
+    *)
+        echo "Usage: di-power-action <shutdown|reboot|logout|cancel> [seconds]" >&2
+        exit 2
+        ;;
+esac
+
+TS="$(date +%s%3N)"
+REQ="${ACTION}:${SECS}:${TS}"
+
+qdbus6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "
+desktops().forEach(function (d) {
+  d.widgets().forEach(function (w) {
+    if (w.type === 'org.eslam.dynamicisland') {
+      w.currentConfigGroup = ['General'];
+      w.writeConfig('powerActionRequest', '${REQ}');
+    }
+  });
+});
+panels().forEach(function (p) {
+  p.widgets().forEach(function (w) {
+    if (w.type === 'org.eslam.dynamicisland') {
+      w.currentConfigGroup = ['General'];
+      w.writeConfig('powerActionRequest', '${REQ}');
+    }
+  });
+});
+print('POWER_REQ_SENT:${REQ}');
+"

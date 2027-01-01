@@ -1,11 +1,11 @@
 .pragma library
 
 var defaults = {
-    preset: "text",
-    fontFamily: "Liberation Serif",
-    clockWeight: "Bold",
-    clockScale: 105,
-    scrimOpacity: 51,
+    preset: "pylon-rounded",
+    fontFamily: "Inter",
+    clockWeight: "ExtraBold",
+    clockScale: 100,
+    scrimOpacity: 42,
     greetingEnabled: true,
-    accentColor: "#57e389"
+    accentColor: "#B8B4F2"
 };

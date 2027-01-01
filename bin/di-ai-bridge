@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""di-ai-bridge — Lightweight AI assistant auto-detector & prompt dispatcher for Dynamic Island.
+
+Detects actually installed tools (Antigravity IDE, Claude Code, Codex/ChatGPT CLI, Gemini CLI,
+Ollama, OpenCode, Aider). Never fabricates quota numbers; reports honest local activity stats.
+Uses a 15-second JSON cache in ~/.cache/di-ai-bridge/status.json to keep polling lightweight.
+"""
+from __future__ import annotations
+
+import base64
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+CACHE_DIR = HOME / ".cache/di-ai-bridge"
+CACHE_FILE = CACHE_DIR / "status.json"
+CACHE_TTL = 15.0
+PROMPT_LOG = HOME / ".local/share/org.eslam.dynamicisland/ai_last_prompt.txt"
+ANTIGRAVITY_APPIMAGE = HOME / "Downloads/Programs/Antigravity.AppImage"
+ANTIGRAVITY_WRAPPER = HOME / ".local/bin/antigravity"
+ANTIGRAVITY_DATA = HOME / ".gemini/antigravity"
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _find_exec(name: str, extra_paths: tuple[Path, ...] = ()) -> str:
+    extra = [os.path.expanduser(p) for p in ("~/.local/bin", "~/.npm-global/bin", "~/.claude/local")]
+    hit = shutil.which(name, path=os.pathsep.join([os.environ.get("PATH", "")] + extra))
+    if hit:
+        return hit
+    for p in extra_paths:
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return ""
+
+
+def _pgrep(pattern: str) -> bool:
+    try:
+        r = subprocess.run(["pgrep", "-f", pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _detect_antigravity() -> dict[str, Any] | None:
+    bin_path = ""
+    for cand in (ANTIGRAVITY_WRAPPER, ANTIGRAVITY_APPIMAGE):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            bin_path = str(cand)
+            break
+    if not bin_path:
+        bin_path = _find_exec("agy") or _find_exec("antigravity")
+    if not bin_path and not ANTIGRAVITY_DATA.is_dir():
+        return None
+
+    running = _pgrep(r"antigravity-app|Antigravity\.AppImage")
+    conv_dir = ANTIGRAVITY_DATA / "conversations"
+    total_chats = 0
+    today_chats = 0
+    active_recent = False
+    now = time.time()
+    today = datetime.date.today()
+
+    if conv_dir.is_dir():
+        for entry in conv_dir.iterdir():
+            name = entry.name
+            if name.endswith(".db"):
+                total_chats += 1
+                try:
+                    st = entry.stat()
+                    if datetime.date.fromtimestamp(st.st_mtime) == today:
+                        today_chats += 1
+                    if now - st.st_mtime < 90.0:
+                        active_recent = True
+                except OSError:
+                    pass
+            elif name.endswith(".db-wal") and running:
+                try:
+                    if now - entry.stat().st_mtime < 90.0:
+                        active_recent = True
+                except OSError:
+                    pass
+
+    if running and active_recent:
+        status = "active"
+    elif running:
+        status = "idle"
+    else:
+        status = "ready"
+
+    short_usage = f"{today_chats} today · {total_chats} chats" if total_chats > 0 else status
+    if total_chats > 0:
+        state_lbl = "Running" if running else "Closed"
+        detail = f"{state_lbl} · {today_chats} active today ({total_chats} total chats) · Local activity (no quota API)"
+    else:
+        detail = "Installed · Local status only (no quota API)"
+
+    ls_api = bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
+    return {
+        "id": "antigravity",
+        "short": "AGY",
+        "name": "Antigravity IDE",
+        "installed": True,
+        "running": running,
+        "status": status,
+        "usage": short_usage,
+        "usageDetail": detail,
+        "quotaMode": "local-activity",
+        "supportsChat": True,
+        "chatMode": "api" if ls_api else "clipboard-launch",
+        "bin": bin_path,
+    }
+
+
+def _detect_claude() -> dict[str, Any] | None:
+    exe = _find_exec("claude", (HOME / ".claude/local/claude",))
+    if not exe:
+        return None
+    running = _pgrep(r"/claude(\s|$)")
+    return {
+        "id": "claude",
+        "short": "CLD",
+        "name": "Claude Code",
+        "installed": True,
+        "running": running,
+        "status": "active" if running else "ready",
+        "usage": "Running" if running else "Ready",
+        "usageDetail": "Installed CLI · Hooks/usage available when enabled",
+        "quotaMode": "status-only",
+        "supportsChat": True,
+        "chatMode": "cli",
+        "bin": exe,
+    }
+
+
+def _detect_simple_cli(tool_id: str, short: str, name: str, bin_name: str, proc_pat: str, supports_chat: bool = True) -> dict[str, Any] | None:
+    exe = _find_exec(bin_name)
+    if not exe:
+        return None
+    running = _pgrep(proc_pat)
+    return {
+        "id": tool_id,
+        "short": short,
+        "name": name,
+        "installed": True,
+        "running": running,
+        "status": "active" if running else "ready",
+        "usage": "Running" if running else "Ready",
+        "usageDetail": f"Installed ({Path(exe).name}) · Status only (no quota API)",
+        "quotaMode": "status-only",
+        "supportsChat": supports_chat,
+        "chatMode": "cli" if supports_chat else "none",
+        "bin": exe,
+    }
+
+
+def detect_all(force: bool = False) -> list[dict[str, Any]]:
+    now = time.time()
+    if not force and CACHE_FILE.is_file():
+        try:
+            cached = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and (now - float(cached.get("timestamp", 0))) < CACHE_TTL:
+                tools = cached.get("detected")
+                if isinstance(tools, list):
+                    return tools
+        except Exception:
+            pass
+
+    detected: list[dict[str, Any]] = []
+    for item in (
+        _detect_antigravity(),
+        _detect_claude(),
+        _detect_simple_cli("codex", "CDX", "Codex CLI", "codex", r"\bcodex\b"),
+        _detect_simple_cli("chatgpt", "GPT", "ChatGPT CLI", "chatgpt", r"\bchatgpt\b"),
+        _detect_simple_cli("gemini", "GEM", "Gemini CLI", "gemini", r"\bgemini\b"),
+        _detect_simple_cli("ollama", "OLM", "Ollama", "ollama", r"\bollama\b"),
+        _detect_simple_cli("opencode", "OPC", "OpenCode", "opencode", r"\bopencode\b"),
+        _detect_simple_cli("aider", "AID", "Aider", "aider", r"\baider\b"),
+    ):
+        if item is not None:
+            detected.append(item)
+
+    _atomic_write_json(CACHE_FILE, {"detected": detected, "timestamp": now})
+    return detected
+
+
+def pick_active(detected: list[dict[str, Any]], preferred: str) -> str:
+    ids = [t["id"] for t in detected]
+    pref = (preferred or "auto").strip().lower()
+    if pref and pref != "auto" and pref in ids:
+        return pref
+    if "antigravity" in ids:
+        return "antigravity"
+    return ids[0] if ids else ""
+
+
+def _copy_clipboard(text: str) -> bool:
+    wl = shutil.which("wl-copy")
+    if not wl:
+        return False
+    try:
+        subprocess.run([wl], input=text, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        return True
+    except Exception:
+        return False
+
+
+def send_prompt(tool_id: str, prompt: str) -> dict[str, Any]:
+    text = (prompt or "").strip()
+    if not text:
+        return {"ok": False, "message": "Prompt is empty."}
+
+    detected = detect_all(force=False)
+    by_id = {t["id"]: t for t in detected}
+    tool = by_id.get(tool_id)
+    if not tool:
+        return {"ok": False, "message": f"Tool '{tool_id}' is not installed."}
+
+    PROMPT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    PROMPT_LOG.write_text(text + "\n", encoding="utf-8")
+
+    if tool_id == "antigravity":
+        addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        if addr and csrf:
+            url = f"http://{addr}/product.v1.ConversationService/CreateConversation"
+            body = json.dumps({"prompt": [{"text": text}], "model": "flash"}).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    resp.read()
+                return {"ok": True, "mode": "api", "message": "Sent to Antigravity conversation."}
+            except (urllib.error.URLError, TimeoutError, OSError):
+                pass
+
+        copied = _copy_clipboard(text)
+        launcher = tool.get("bin") or str(ANTIGRAVITY_WRAPPER)
+        if launcher and Path(launcher).is_file():
+            subprocess.Popen([launcher], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        if copied:
+            return {"ok": True, "mode": "clipboard-launch", "message": "Copied & opened Antigravity (Ctrl+V)."}
+        return {"ok": True, "mode": "launch", "message": "Opened Antigravity (wl-copy unavailable)."}
+
+    exe = tool.get("bin", "")
+    if not exe:
+        return {"ok": False, "message": f"No binary found for {tool['name']}."}
+
+    term = shutil.which("alacritty") or shutil.which("konsole") or shutil.which("kitty")
+    if term:
+        if tool_id == "claude":
+            cmd = [term, "-e", exe, text]
+        elif tool_id in ("codex", "gemini", "opencode"):
+            cmd = [term, "-e", exe, text]
+        else:
+            cmd = [term, "-e", exe]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"ok": True, "mode": "terminal", "message": f"Launched {tool['name']} in terminal."}
+
+    _copy_clipboard(text)
+    return {"ok": True, "mode": "clipboard", "message": f"Copied prompt for {tool['name']}."}
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if args and args[0] in ("--send", "--send-b64"):
+        if len(args) < 3:
+            print(json.dumps({"ok": False, "message": "Usage: --send[-b64] <tool> <prompt>"}))
+            return 2
+        tid = args[1]
+        raw = args[2]
+        if args[0] == "--send-b64":
+            try:
+                raw = base64.b64decode(raw).decode("utf-8", errors="replace")
+            except Exception:
+                print(json.dumps({"ok": False, "message": "Invalid base64 prompt."}))
+                return 2
+        print(json.dumps(send_prompt(tid, raw), ensure_ascii=False))
+        return 0
+
+    force = "--refresh" in args
+    preferred = "auto"
+    if "--prefer" in args:
+        idx = args.index("--prefer")
+        if idx + 1 < len(args):
+            preferred = args[idx + 1]
+
+    detected = detect_all(force=force)
+    active = pick_active(detected, preferred)
+    payload = {
+        "detected": detected,
+        "activeTool": active,
+        "count": len(detected),
+        "timestamp": round(time.time(), 2),
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

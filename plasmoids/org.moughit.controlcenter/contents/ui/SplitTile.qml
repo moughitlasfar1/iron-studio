@@ -12,11 +12,12 @@ Item {
 
     property color activeColor: Kirigami.Theme.highlightColor
     property color activeHoverColor: Qt.lighter(Kirigami.Theme.highlightColor, 1.08)
-    property color inactiveColor: "#151821"
-    property color inactiveHoverColor: "#1c202c"
-    property color fgOnActive: "#0b0d12"
-    property color textColor: "#cdd6f4"
-    property color subtextColor: "#9aa3bd"
+    property color inactiveColor: "#262646"
+    property color inactiveHoverColor: "#32325A"
+    property color borderColor: "#383861"
+    property color fgOnActive: "#1E1E38"
+    property color textColor: "#ECEBFF"
+    property color subtextColor: "#A8A4CC"
 
     signal toggleClicked()
     signal expandClicked()
@@ -25,41 +26,62 @@ Item {
     implicitWidth: 170
 
     readonly property color fgPrimary: active ? fgOnActive : textColor
-    readonly property color fgSecondary: active ? Qt.rgba(11 / 255, 13 / 255, 18 / 255, 0.78) : subtextColor
+    readonly property color fgSecondary: active ? Qt.alpha(fgOnActive, 0.78) : subtextColor
 
-    // Outer pill surface
+    // Toggle squash transform (pure geometry, zero shaders)
+    onActiveChanged: splitSquashAnim.restart()
+
+    SequentialAnimation {
+        id: splitSquashAnim
+        ParallelAnimation {
+            NumberAnimation { target: splitScale; property: "xScale"; to: 1.05; duration: 75; easing.type: Easing.OutCubic }
+            NumberAnimation { target: splitScale; property: "yScale"; to: 0.94; duration: 75; easing.type: Easing.OutCubic }
+        }
+        ParallelAnimation {
+            NumberAnimation { target: splitScale; property: "xScale"; to: 1.0; duration: 170; easing.type: Easing.OutBack }
+            NumberAnimation { target: splitScale; property: "yScale"; to: 1.0; duration: 170; easing.type: Easing.OutBack }
+        }
+    }
+
+    transform: Scale {
+        id: splitScale
+        origin.x: tile.width / 2
+        origin.y: tile.height / 2
+    }
+
+    // Outer rounded pill surface
     Rectangle {
         anchors.fill: parent
-        radius: 20
+        radius: 22
         color: tile.active
             ? (rightMa.containsMouse || leftMa.containsMouse ? tile.activeHoverColor : tile.activeColor)
             : (rightMa.containsMouse || leftMa.containsMouse ? tile.inactiveHoverColor : tile.inactiveColor)
         border.width: 1
-        border.color: tile.active ? "transparent" : Qt.rgba(205 / 255, 214 / 255, 244 / 255, 0.08)
+        border.color: tile.active ? "transparent" : tile.borderColor
 
         Behavior on color { ColorAnimation { duration: 130 } }
     }
 
-    // Left icon button — strictly toggles ON/OFF (non-overlapping sibling MouseArea)
+    // Left circular icon badge — strictly toggles ON/OFF
     Rectangle {
         id: leftBtn
-        width: 48
-        height: 48
-        radius: 14
+        width: 44
+        height: 44
+        radius: 22
         anchors.left: parent.left
-        anchors.leftMargin: 7
+        anchors.leftMargin: 9
         anchors.verticalCenter: parent.verticalCenter
         color: tile.active
-            ? Qt.rgba(11 / 255, 13 / 255, 18 / 255, leftMa.containsMouse ? 0.22 : 0.12)
-            : Qt.rgba(205 / 255, 214 / 255, 244 / 255, leftMa.containsMouse ? 0.16 : 0.07)
+            ? Qt.alpha(tile.fgOnActive, leftMa.containsMouse ? 0.22 : 0.14)
+            : Qt.alpha(tile.textColor, leftMa.containsMouse ? 0.16 : 0.08)
 
         Behavior on color { ColorAnimation { duration: 120 } }
 
         Kirigami.Icon {
             anchors.centerIn: parent
             source: tile.iconName
-            width: 20
-            height: 20
+            width: 19
+            height: 19
             isMask: true
             color: tile.fgPrimary
         }
@@ -73,7 +95,7 @@ Item {
         }
     }
 
-    // Right text area — strictly expands inline list (non-overlapping sibling MouseArea)
+    // Right text area — strictly expands inline list
     Item {
         id: rightArea
         anchors.left: leftBtn.right
@@ -83,7 +105,7 @@ Item {
 
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 9
+            anchors.leftMargin: 10
             anchors.rightMargin: 10
             spacing: 2
 
@@ -111,8 +133,8 @@ Item {
 
             Kirigami.Icon {
                 source: "go-next-symbolic"
-                Layout.preferredWidth: 14
-                Layout.preferredHeight: 14
+                Layout.preferredWidth: 13
+                Layout.preferredHeight: 13
                 isMask: true
                 color: tile.fgPrimary
                 opacity: rightMa.containsMouse ? 0.95 : 0.55

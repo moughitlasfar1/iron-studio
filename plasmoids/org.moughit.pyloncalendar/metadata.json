@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "KPlugin": {
+        "Id": "org.moughit.pyloncalendar",
+        "Name": "Pylon Calendar",
+        "Description": "Material 3 Expressive 24h clock and Google Calendar-style popup synced to Iron Studio profiles",
+        "Icon": "view-calendar",
+        "Category": "Date and Time",
+        "Version": "1.0",
+        "License": "GPL-3.0-or-later",
+        "Authors": [{ "Name": "Moughit" }]
+    }
+}

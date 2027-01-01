@@ -1,0 +1,2914 @@
+#!/usr/bin/env python3
+"""Iron Settings — Unified Android 18 / Pylon OS 0.3 Material 3 Expressive Hub.
+
+Consolidates Iron Settings, Iron Studio, and Dynamic Island Settings into one
+cleanly sectioned GTK4/Libadwaita app backed by iron-studio's shared engine.
+
+Zero daemon when closed, zero shaders, zero blur/translucency (nouveau-safe).
+Dynamically themed from the active Iron Studio profile JSON with live 1.5s reload.
+"""
+from __future__ import annotations
+
+import copy
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, GLib, Gtk
+
+HOME = Path.home()
+IRON_STUDIO_BIN = HOME / ".local/bin/iron-studio"
+PROFILES_DIR = HOME / ".config/iron-studio/profiles"
+ACTIVE_PROFILE_FILE = HOME / ".config/iron-studio/active-profile"
+SETTINGS_JSON = HOME / ".config/iron-studio/settings.json"
+LOCKSCREEN_JSON = HOME / ".config/moughit-lockscreen.json"
+SYNC_SDDM_BIN = HOME / ".local/bin/sync-ironlock-to-sddm.sh"
+DI_SETTINGS_BIN = HOME / ".local/bin/dynamic-island-settings"
+AI_BRIDGE_BIN = HOME / ".local/bin/di-ai-bridge"
+QUICK_NOTE_FILE = HOME / ".local/share/org.eslam.dynamicisland/quick_note.txt"
+IRON_FILES_BIN = HOME / ".local/bin/iron-files"
+IRON_WEATHER_BIN = HOME / ".local/bin/iron-weather-app"
+ECO_GALLERY_BIN = HOME / ".local/bin/ecosystem-gallery"
+
+PROFILE_ORDER = [
+    "pylon-lavender",
+    "pylon-teal",
+    "pylon-berry",
+    "pylon-garden",
+    "pylon-expressive",
+    "material-expressive",
+    "midnight-glass",
+    "smooth-dark",
+    "coding-zen",
+]
+
+BUILTIN_PROFILES = set(PROFILE_ORDER)
+
+# 3 crisp sidebar groups / 9 sections
+SIDEBAR_GROUPS: list[tuple[str, list[tuple[str, str, str, str, str]]]] = [
+    ("CONNECTIVITY & DEVICE", [
+        ("network",       "Network & Internet",    "network-wireless-symbolic",              "#4F86F7", "#FFFFFF"),
+        ("devices",       "Connected Devices",     "bluetooth-active-symbolic",              "#26A69A", "#FFFFFF"),
+        ("display",       "Display & Sound",       "preferences-desktop-display-symbolic",   "#F4A259", "#1E1E38"),
+    ]),
+    ("APPEARANCE & SHELL", [
+        ("wallpaper",     "Wallpaper & Style",     "preferences-desktop-wallpaper-symbolic", "#B8B4F2", "#1E1E38"),
+        ("desktop-dock",  "Desktop & Dock",        "preferences-desktop-plasma-symbolic",    "#7C9EFF", "#1E1E38"),
+        ("dynamic-island","Dynamic Island & AI",   "view-app-grid-symbolic",                 "#9B72F2", "#FFFFFF"),
+        ("lockscreen",    "Lock Screen & Login",   "system-lock-screen-symbolic",            "#F2B8D0", "#1E1E38"),
+    ]),
+    ("SYSTEM & APPS", [
+        ("notifications", "Notifications & Modes", "preferences-system-notifications-symbolic", "#E86F2C", "#FFFFFF"),
+        ("system",        "Apps & System",         "preferences-system-symbolic",            "#66BB6A", "#1E1E38"),
+    ]),
+]
+
+ALL_SECTION_IDS = {cid for _g, items in SIDEBAR_GROUPS for cid, *_ in items}
+
+SECTION_ALIASES = {
+    "profiles": "wallpaper",
+    "theme": "wallpaper",
+    "themes": "wallpaper",
+    "style": "wallpaper",
+    "colors": "wallpaper",
+    "dock": "desktop-dock",
+    "topbar": "desktop-dock",
+    "panel": "desktop-dock",
+    "widgets": "desktop-dock",
+    "desktop": "desktop-dock",
+    "island": "dynamic-island",
+    "di": "dynamic-island",
+    "ai": "dynamic-island",
+    "notes": "dynamic-island",
+    "lock": "lockscreen",
+    "sddm": "lockscreen",
+    "login": "lockscreen",
+    "modes": "notifications",
+    "dnd": "notifications",
+    "safety": "system",
+    "backups": "system",
+    "apps": "system",
+    "sound": "display",
+}
+
+LOCK_PRESET_LABELS = [
+    ("pylon-rounded", "Pylon Rounded"),
+    ("pylon-editorial", "Pylon Editorial"),
+    ("classic", "Classic"),
+    ("stacked", "Stacked"),
+    ("text", "Text"),
+    ("one", "One"),
+    ("inverted", "Inverted"),
+]
+
+CLOCK_WEIGHTS = ["Regular", "Medium", "SemiBold", "Bold", "ExtraBold"]
+
+LANG_OPTIONS = [
+    ("auto", "Auto (System)"),
+    ("en", "English"),
+    ("ar", "العربية (Arabic)"),
+    ("pt_BR", "Português (BR)"),
+]
+
+DOCK_POSITIONS = [("bottom", "Bottom"), ("left", "Left"), ("right", "Right")]
+DOCK_HIDING = [
+    ("dodgewindows", "Dodge Windows"),
+    ("autohide", "Auto-Hide"),
+    ("none", "Always Visible"),
+]
+
+ACCENT_SWATCHES = ["#B8B4F2", "#72E5EF", "#F6B0BB", "#E86F2C", "#57E389", "#89B4FA", "#F4A259", "#6D6257"]
+
+SEARCH_INDEX = [
+    # Connectivity & Device
+    ("Wi-Fi", "network", "Toggle wireless radio, inspect SSID, reconnect"),
+    ("Network Settings (KDE)", "kcm:kcm_networkmanagement", "Open KDE network management"),
+    ("Bluetooth", "devices", "Toggle Bluetooth power and paired devices"),
+    ("Bluetooth Settings (KDE)", "kcm:kcm_bluetooth", "Open KDE Bluetooth pairing"),
+    ("Brightness", "display", "Adjust screen brightness with Pylon slider"),
+    ("Volume & Sound", "display", "Adjust master audio volume and mute"),
+    ("Night Light", "display", "Warm display color temperature"),
+    ("Display Configuration (KDE)", "kcm:kcm_kscreen", "Resolution, scale, refresh rate"),
+    ("Audio Mixer (KDE)", "kcm:kcm_pulseaudio", "Output devices and per-app mixer"),
+    # Wallpaper & Style
+    ("Wallpaper & Profiles", "wallpaper", "Switch all Pylon & Iron Studio themes live"),
+    ("Living Light", "wallpaper", "Toggle between Pylon Lavender dark and Garden light"),
+    ("Change Desktop Wallpaper", "wallpaper", "Pick a desktop background image"),
+    ("Save Custom Profile", "wallpaper", "Save current desktop palette as a reusable profile"),
+    ("Delete Custom Profile", "wallpaper", "Hold-to-confirm deletion for custom profiles"),
+    ("UI Corner Radius", "wallpaper", "Adjust global Material 3 corner roundness"),
+    ("Accent Color Swatches", "wallpaper", "Quickly tint the active desktop accent"),
+    ("Sync KDE System Settings Style", "wallpaper", "Sync Qt Kvantum style & Tela-circle icons"),
+    # Desktop & Dock
+    ("KWin Blur Safety Banner", "desktop-dock", "Keep blur & translucency OFF on nouveau"),
+    ("Smooth Dock", "desktop-dock", "Position, auto-hide, floating pill, icon size, radius"),
+    ("Dock Magnification & Bounce", "desktop-dock", "Toggle hover magnification, bounce, divider"),
+    ("Top Bar & Panel Colorizer", "desktop-dock", "Floating top bar, height, and 1px rim border"),
+    ("Edit Control Center Tiles", "desktop-dock", "Open inline Android 18 tile editor"),
+    ("Desktop Widgets Gallery", "desktop-dock", "Add/remove clock, weather, quote, media widgets"),
+    ("Unlock / Move Widgets", "desktop-dock", "Toggle Plasma edit mode to drag widgets"),
+    ("KWin Transform Animations", "desktop-dock", "Zero-shader animation status"),
+    # Dynamic Island & AI
+    ("Dynamic Island Visibility & Shape", "dynamic-island", "Always, Smart, Minimal, Hidden; Pill, Notch, Slim"),
+    ("Dynamic Island Themes", "dynamic-island", "12 blur-free theme presets with swatches"),
+    ("Smart Greetings & Language", "dynamic-island", "Time-of-day greeting and Auto/EN/AR/PT_BR"),
+    ("Quick Notes (Island)", "dynamic-island", "Edit quick_note.txt synced with Dynamic Island"),
+    ("AI Assistant (di-ai-bridge)", "dynamic-island", "Auto-detect installed AI tools and pill badge"),
+    ("More Dynamic Island Settings", "dynamic-island", "Open full Plasma widget dialog"),
+    # Lock Screen & Login
+    ("Lock Screen Presets", "lockscreen", "Pylon Rounded, Editorial, Classic, Stacked, Text, One, Inverted"),
+    ("Lock Screen Live Preview", "lockscreen", "Preview wallpaper, clock font, weight & scale"),
+    ("Lock Screen Font & Weight", "lockscreen", "Geometric sans family & Regular–ExtraBold weight"),
+    ("Lock Screen Wallpaper", "lockscreen", "Change kscreenlocker background image"),
+    ("Test Lock Screen Preview", "lockscreen", "Launch kscreenlocker_greet --testing safely"),
+    ("Sync to Login Screen (SDDM)", "lockscreen", "Push Iron Lock theme to SDDM"),
+    ("Reset Stock Plasma Lock Screen", "lockscreen", "Hold-to-confirm revert to stock lockscreen"),
+    # Notifications & Modes
+    ("Do Not Disturb", "notifications", "Quiet desktop notification popups"),
+    ("Desktop Modes", "notifications", "Standard, Zen (DND), and Creator layout modes"),
+    # Apps & System
+    ("Storage & Memory", "system", "Disk and RAM usage summary"),
+    ("GPU & Theme Status Pills", "system", "nouveau, Kvantum, Tela-circle, Baloo OFF"),
+    ("Iron Files", "system", "Launch Material 3 Expressive file manager"),
+    ("Iron Weather", "system", "Launch Open-Meteo weather app"),
+    ("Ecosystem Gallery", "system", "Launch Google Photos & local gallery"),
+    ("Dolphin File Manager", "system", "Launch native KDE file manager"),
+    ("Software Updates", "system", "Check CachyOS updates"),
+    ("Classic KDE Settings", "app:systemsettings", "Launch full KDE System Settings"),
+]
+
+
+def resolve_section_id(raw: str | None) -> str:
+    if not raw:
+        return "wallpaper"
+    key = raw.strip().lower()
+    if key in ALL_SECTION_IDS:
+        return key
+    return SECTION_ALIASES.get(key, "wallpaper")
+
+
+def load_module_from_path(name: str, path: Path) -> Any:
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def hex_to_rgb(hx: str) -> tuple[int, int, int]:
+    h = (hx or "").strip().lstrip("#")
+    if len(h) != 6:
+        return (184, 180, 242)
+    try:
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except ValueError:
+        return (184, 180, 242)
+
+
+def hex_rgb_f(hx: str) -> tuple[float, float, float]:
+    r, g, b = hex_to_rgb(hx)
+    return (r / 255.0, g / 255.0, b / 255.0)
+
+
+def luma(hx: str) -> float:
+    r, g, b = hex_to_rgb(hx)
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+
+
+def mix_hex(base: str, tint: str, w: float) -> str:
+    br, bg, bb = hex_to_rgb(base)
+    tr, tg, tb = hex_to_rgb(tint)
+    return f"#{round(br*(1-w)+tr*w):02x}{round(bg*(1-w)+tg*w):02x}{round(bb*(1-w)+tb*w):02x}"
+
+
+def load_active_profile_id() -> str:
+    try:
+        if ACTIVE_PROFILE_FILE.is_file():
+            pid = ACTIVE_PROFILE_FILE.read_text(encoding="utf-8").strip()
+            if pid and (PROFILES_DIR / f"{pid}.json").is_file():
+                return pid
+    except Exception:
+        pass
+    return "pylon-lavender"
+
+
+def load_profile_dict(pid: str | None = None) -> dict[str, Any]:
+    target = pid or load_active_profile_id()
+    p = PROFILES_DIR / f"{target}.json"
+    if p.is_file():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d.setdefault("id", target)
+            return d
+        except Exception:
+            pass
+    return {
+        "id": "pylon-lavender",
+        "name": "Pylon Lavender",
+        "surface_bg": "#1E1E38",
+        "hover_bg": "#262646",
+        "rim_color": "#383861",
+        "accent_color": "#B8B4F2",
+        "secondary_accent": "#F2B8D0",
+        "text_color": "#ECEBFF",
+        "muted_color": "#A8A4CC",
+        "uiRadius": 24,
+    }
+
+
+def list_all_profiles() -> list[dict[str, Any]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    if PROFILES_DIR.is_dir():
+        for fp in sorted(PROFILES_DIR.glob("*.json")):
+            try:
+                d = json.loads(fp.read_text(encoding="utf-8"))
+                pid = d.get("id") or fp.stem
+                d["id"] = pid
+                by_id[pid] = d
+            except Exception:
+                continue
+    out: list[dict[str, Any]] = []
+    for k in PROFILE_ORDER:
+        if k in by_id:
+            out.append(by_id.pop(k))
+    for k in sorted(by_id.keys()):
+        out.append(by_id[k])
+    return out
+
+
+def palette_from_profile(prof: dict[str, Any]) -> dict[str, Any]:
+    bg = prof.get("surface_bg", "#1E1E38")
+    surf = prof.get("hover_bg", mix_hex(bg, "#ffffff", 0.06))
+    rim = prof.get("rim_color", "#383861")
+    acc = prof.get("accent_color", "#B8B4F2")
+    acc2 = prof.get("secondary_accent", mix_hex(acc, "#ffffff", 0.25))
+    text = prof.get("text_color", "#ECEBFF")
+    muted = prof.get("muted_color", "#A8A4CC")
+    is_light = luma(bg) > 0.58
+    on_acc = "#1E1E38" if luma(acc) > 0.58 else "#FFFFFF"
+    rad = max(12, min(26, int(prof.get("uiRadius", 24))))
+    return {
+        "id": prof.get("id", "pylon-lavender"),
+        "name": prof.get("name", "Pylon Lavender"),
+        "bg": bg,
+        "surf": surf,
+        "rim": rim,
+        "accent": acc,
+        "accent2": acc2,
+        "text": text,
+        "muted": muted,
+        "is_light": is_light,
+        "on_acc": on_acc,
+        "radius": rad,
+        "sidebar_bg": mix_hex(bg, "#000000" if not is_light else "#dfd8ce", 0.05),
+        "surf_hover": mix_hex(surf, acc, 0.12),
+    }
+
+
+def make_settings_css(pal: dict[str, Any], di_themes: list[tuple[str, str, str, str]]) -> str:
+    r, g, b = hex_to_rgb(pal["accent"])
+    rr, rg, rb = hex_to_rgb(pal["rim"])
+    rad = pal["radius"]
+    btn_rad = max(10, min(20, rad - 4))
+    bg = pal["bg"]
+    surf = pal["surf"]
+    s_bg = pal["sidebar_bg"]
+    s_hov = pal["surf_hover"]
+    text = pal["text"]
+    muted = pal["muted"]
+    acc = pal["accent"]
+    on_acc = pal["on_acc"]
+    danger = "#E05263"
+
+    badge_css = "\n".join(
+        f"    .is-badge-{cid} {{ background-color: {bbg}; color: {bfg}; }}"
+        for _g, items in SIDEBAR_GROUPS for cid, _lbl, _ico, bbg, bfg in items
+    )
+    di_swatches = "\n".join(
+        f"    .di-sw-{tid} {{ background-color: {bhex}; border: 2px solid {ahex}; border-radius: 999px; min-width: 24px; min-height: 24px; }}"
+        for tid, _name, bhex, ahex in di_themes
+    )
+
+    accent_css = "\n".join(
+        f"    .is-accent-swatch-{i} {{ background-color: {hx}; }}"
+        for i, hx in enumerate(ACCENT_SWATCHES)
+    )
+    return f"""
+    @define-color accent_color {acc};
+    @define-color accent_bg_color {acc};
+    @define-color accent_fg_color {on_acc};
+    * {{
+        text-shadow: none;
+    }}
+    window, .background, scrolledwindow, viewport, stack {{
+        background-color: {bg};
+        color: {text};
+    }}
+    headerbar {{
+        background-color: {bg};
+        border-bottom: 1px solid rgba({rr}, {rg}, {rb}, 0.72);
+        box-shadow: none;
+    }}
+    .is-sidebar, scrolledwindow.is-sidebar, scrolledwindow.is-sidebar viewport {{
+        background-color: {s_bg};
+    }}
+    .is-sidebar {{
+        border-right: 1px solid rgba({rr}, {rg}, {rb}, 0.78);
+    }}
+    .is-group-label {{
+        font-size: 10px;
+        font-weight: 800;
+        color: {muted};
+        letter-spacing: 0.9px;
+        padding-left: 10px;
+        padding-top: 8px;
+        padding-bottom: 2px;
+    }}
+    .is-nav-row {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 999px;
+        padding: 6px 12px;
+        min-height: 42px;
+        color: {text};
+        transition: all 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    .is-nav-row:hover {{
+        background-color: {s_hov};
+    }}
+    .is-nav-row-active {{
+        background-color: {acc};
+        border: 1px solid {acc};
+        border-radius: 999px;
+        padding: 6px 12px;
+        min-height: 42px;
+        color: {on_acc};
+        font-weight: 700;
+    }}
+    .is-nav-row-active label {{
+        color: {on_acc};
+        font-weight: 700;
+    }}
+    .is-badge-circle {{
+        border-radius: 999px;
+        min-width: 32px;
+        min-height: 32px;
+    }}
+{badge_css}
+{di_swatches}
+{accent_css}
+    listbox.is-combo-list, listbox.is-combo-list > row {{
+        background-color: transparent;
+        border: none;
+        padding: 0;
+        box-shadow: none;
+    }}
+    listbox.is-combo-list > row:hover {{
+        background-color: transparent;
+    }}
+    .is-card {{
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.90);
+        border-radius: {rad}px;
+        padding: 14px 16px;
+        box-shadow: none;
+    }}
+    .is-prof-card {{
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.88);
+        border-radius: {rad}px;
+        padding: 12px 14px;
+        box-shadow: none;
+    }}
+    .is-prof-card-active {{
+        background-color: rgba({r}, {g}, {b}, 0.14);
+        border: 2px solid {acc};
+        border-radius: {rad}px;
+        padding: 11px 13px;
+        box-shadow: none;
+    }}
+    .is-di-card {{
+        background-color: {bg};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.88);
+        border-radius: {btn_rad}px;
+        padding: 8px 10px;
+        box-shadow: none;
+    }}
+    .is-di-card-active {{
+        background-color: rgba({r}, {g}, {b}, 0.18);
+        border: 2px solid {acc};
+        border-radius: {btn_rad}px;
+        padding: 7px 9px;
+        box-shadow: none;
+    }}
+    .is-pill-btn {{
+        background-color: {acc};
+        color: {on_acc};
+        border: none;
+        border-radius: 999px;
+        padding: 7px 18px;
+        font-weight: 700;
+        box-shadow: none;
+    }}
+    .is-pill-btn:disabled {{
+        background-color: rgba({rr}, {rg}, {rb}, 0.45);
+        color: {muted};
+    }}
+    .is-tonal-btn {{
+        background-color: rgba({r}, {g}, {b}, 0.16);
+        color: {text};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.85);
+        border-radius: 999px;
+        padding: 6px 14px;
+        font-weight: 600;
+        box-shadow: none;
+    }}
+    .is-tonal-btn:hover {{
+        background-color: rgba({r}, {g}, {b}, 0.26);
+    }}
+    .is-danger-btn {{
+        background-color: rgba(224, 82, 99, 0.16);
+        color: {danger};
+        border: 1px solid rgba(224, 82, 99, 0.48);
+        border-radius: 999px;
+        padding: 6px 14px;
+        font-weight: 700;
+        box-shadow: none;
+    }}
+    .is-chip-active {{
+        background-color: {acc};
+        color: {on_acc};
+        border: 1px solid {acc};
+        border-radius: 999px;
+        padding: 5px 14px;
+        font-weight: 700;
+        box-shadow: none;
+    }}
+    .is-chip {{
+        background-color: {bg};
+        color: {text};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.90);
+        border-radius: 999px;
+        padding: 5px 14px;
+        font-weight: 600;
+        box-shadow: none;
+    }}
+    .is-chip:hover {{
+        background-color: {s_hov};
+    }}
+    .is-active-badge {{
+        background-color: {acc};
+        color: {on_acc};
+        border-radius: 999px;
+        padding: 2px 10px;
+        font-size: 11px;
+        font-weight: 700;
+    }}
+    .is-muted {{
+        color: {muted};
+        font-size: 12px;
+    }}
+    .is-title {{
+        font-size: 26px;
+        font-weight: 800;
+        color: {text};
+    }}
+    .is-section {{
+        font-size: 12px;
+        font-weight: 700;
+        color: {acc};
+        letter-spacing: 0.6px;
+    }}
+    .is-value-pill {{
+        background-color: rgba({r}, {g}, {b}, 0.16);
+        color: {text};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.70);
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: 12px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+    }}
+    .is-ok-pill {{
+        background-color: rgba(102, 187, 106, 0.18);
+        color: {text};
+        border: 1px solid rgba(102, 187, 106, 0.55);
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: 11px;
+        font-weight: 700;
+    }}
+    .is-warn-pill {{
+        background-color: rgba(232, 111, 44, 0.22);
+        color: {text};
+        border: 1px solid rgba(232, 111, 44, 0.65);
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: 11px;
+        font-weight: 700;
+    }}
+    .is-search-entry {{
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.90);
+        border-radius: 999px;
+        padding: 2px 12px;
+        color: {text};
+    }}
+    .is-search-row {{
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.85);
+        border-radius: {btn_rad}px;
+        padding: 9px 14px;
+    }}
+    .is-search-row:hover {{
+        background-color: {s_hov};
+        border-color: {acc};
+    }}
+    .is-note-view, .is-note-view text {{
+        background-color: {bg};
+        color: {text};
+        border-radius: 14px;
+    }}
+    .is-note-frame {{
+        background-color: {bg};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.90);
+        border-radius: 14px;
+        padding: 8px;
+    }}
+    .is-entry {{
+        background-color: {bg};
+        color: {text};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.90);
+        border-radius: 14px;
+        padding: 6px 12px;
+    }}
+    switch > slider {{
+        transition: all 180ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    }}
+    switch:checked {{
+        background-color: {acc};
+    }}
+    switch:checked > slider {{
+        background-color: {on_acc};
+    }}
+    switch:active > slider {{
+        min-width: 26px;
+        border-radius: 999px;
+    }}
+    progressbar.is-inline-progress trough {{
+        background-color: rgba({rr}, {rg}, {rb}, 0.40);
+        border-radius: 999px;
+        min-height: 4px;
+    }}
+    progressbar.is-inline-progress progress {{
+        background-color: {acc};
+        border-radius: 999px;
+        min-height: 4px;
+    }}
+    .is-banner-warn {{
+        background-color: rgba(232, 111, 44, 0.22);
+        border: 1px solid rgba(232, 111, 44, 0.65);
+        border-radius: {rad}px;
+        padding: 10px 14px;
+    }}
+    dropdown > button {{
+        background-color: {bg};
+        color: {text};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.88);
+        border-radius: 999px;
+        padding: 4px 12px;
+    }}
+    scale trough {{
+        background-color: rgba({rr}, {rg}, {rb}, 0.45);
+        border-radius: 999px;
+        min-height: 8px;
+    }}
+    scale highlight {{
+        background-color: {acc};
+        border-radius: 999px;
+        min-height: 8px;
+    }}
+    scale slider {{
+        background-color: {acc};
+        border: 2px solid {on_acc};
+        border-radius: 999px;
+        min-width: 18px;
+        min-height: 18px;
+    }}
+    .is-accent-dot {{
+        border-radius: 999px;
+        min-width: 28px;
+        min-height: 28px;
+        padding: 0;
+        border: 2px solid transparent;
+    }}
+    .is-accent-dot-active {{
+        border: 2px solid {text};
+    }}
+    """
+
+
+def run_cmd(args: list[str], timeout: float = 5.0) -> tuple[int, str]:
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip()
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def spawn_detached(args: list[str]) -> None:
+    try:
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass
+
+
+def draw_rrect(ctx: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+    r = max(0.0, min(r, w / 2.0, h / 2.0))
+    ctx.new_sub_path()
+    ctx.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
+    ctx.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
+    ctx.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
+    ctx.arc(x + r, y + r, r, math.pi, 3.0 * math.pi / 2.0)
+    ctx.close_path()
+
+
+class PylonSlider(Gtk.DrawingArea):
+    """Pylon OS 0.3 / Pixel M3 Expressive split-gap thick flat pill slider (pure Cairo, zero shaders)."""
+
+    def __init__(
+        self,
+        value: float,
+        get_palette: Callable[[], dict[str, Any]],
+        on_change: Callable[[float], None],
+        label: str = "",
+    ) -> None:
+        super().__init__()
+        self._val = max(0.0, min(1.0, float(value)))
+        self._get_pal = get_palette
+        self._on_change = on_change
+        self._label = label
+        self._dragging = False
+        self._drag_start_x = 0.0
+        self.set_content_height(44)
+        self.set_hexpand(True)
+        self.set_draw_func(self._draw)
+
+        drag = Gtk.GestureDrag.new()
+        drag.connect("drag-begin", self._on_drag_begin)
+        drag.connect("drag-update", self._on_drag_update)
+        drag.connect("drag-end", self._on_drag_end)
+        self.add_controller(drag)
+
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", self._on_scroll)
+        self.add_controller(scroll)
+
+    def set_value(self, v: float) -> None:
+        if not self._dragging:
+            self._val = max(0.0, min(1.0, float(v)))
+            self.queue_draw()
+
+    def _update_from_x(self, x: float) -> None:
+        w = max(1, self.get_width())
+        nv = max(0.0, min(1.0, (x - 4.0) / max(1.0, w - 8.0)))
+        if abs(nv - self._val) > 0.004:
+            self._val = nv
+            self.queue_draw()
+            self._on_change(nv)
+
+    def _on_drag_begin(self, _g: Any, start_x: float, _start_y: float) -> None:
+        self._dragging = True
+        self._drag_start_x = start_x
+        self._update_from_x(start_x)
+
+    def _on_drag_update(self, _g: Any, off_x: float, _off_y: float) -> None:
+        self._update_from_x(self._drag_start_x + off_x)
+
+    def _on_drag_end(self, _g: Any, _off_x: float, _off_y: float) -> None:
+        self._dragging = False
+
+    def _on_scroll(self, _c: Any, _dx: float, dy: float) -> bool:
+        step = -0.04 if dy > 0 else 0.04
+        self._val = max(0.0, min(1.0, self._val + step))
+        self.queue_draw()
+        self._on_change(self._val)
+        return True
+
+    @staticmethod
+    def _rrect_asym(ctx: cairo.Context, x: float, y: float, w: float, h: float, tl: float, tr: float, br: float, bl: float) -> None:
+        if w <= 1 or h <= 1:
+            return
+        max_r = min(w / 2.0, h / 2.0)
+        tl, tr, br, bl = min(tl, max_r), min(tr, max_r), min(br, max_r), min(bl, max_r)
+        ctx.new_sub_path()
+        ctx.arc(x + w - tr, y + tr, tr, -math.pi / 2.0, 0.0)
+        ctx.arc(x + w - br, y + h - br, br, 0.0, math.pi / 2.0)
+        ctx.arc(x + bl, y + h - bl, bl, math.pi / 2.0, math.pi)
+        ctx.arc(x + tl, y + tl, tl, math.pi, 3.0 * math.pi / 2.0)
+        ctx.close_path()
+
+    def _draw(self, _area: Any, ctx: cairo.Context, w: int, h: int) -> None:
+        pal = self._get_pal()
+        acc = hex_rgb_f(pal["accent"])
+        on_acc = hex_rgb_f(pal["on_acc"])
+        trk = hex_rgb_f(pal["bg"])
+        rim = hex_rgb_f(pal["rim"])
+        txt = hex_rgb_f(pal["text"])
+
+        handle_w = 4.0
+        gap = 5.0
+        pad = 2.0
+        usable = max(1.0, w - handle_w - pad * 2.0)
+        hx = max(pad, min(w - pad - handle_w, pad + usable * self._val))
+        left_w = max(0.0, hx - gap)
+        right_x = min(float(w), hx + handle_w + gap)
+        right_w = max(0.0, w - right_x)
+
+        if left_w > 4.0:
+            self._rrect_asym(ctx, 0.0, 2.0, left_w, h - 4.0, 16.0, 6.0, 6.0, 16.0)
+            ctx.set_source_rgb(*acc)
+            ctx.fill()
+
+        if right_w > 4.0:
+            self._rrect_asym(ctx, right_x, 2.0, right_w, h - 4.0, 6.0, 16.0, 16.0, 6.0)
+            ctx.set_source_rgb(*trk)
+            ctx.fill_preserve()
+            ctx.set_source_rgba(*rim, 0.90)
+            ctx.set_line_width(1.0)
+            ctx.stroke()
+
+        self._rrect_asym(ctx, hx, 1.0, handle_w, h - 2.0, 2.0, 2.0, 2.0, 2.0)
+        ctx.set_source_rgb(*acc)
+        ctx.fill()
+
+        pct = f"{round(self._val * 100)}%"
+        ctx.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(12.0)
+        if right_w > 48.0:
+            te = ctx.text_extents(pct)
+            ctx.set_source_rgba(*txt, 0.90)
+            ctx.move_to(w - te.width - 14.0, h / 2.0 + te.height / 2.0 - 1.0)
+            ctx.show_text(pct)
+        elif left_w > 54.0:
+            te = ctx.text_extents(pct)
+            ctx.set_source_rgba(*on_acc, 0.92)
+            ctx.move_to(left_w - te.width - 12.0, h / 2.0 + te.height / 2.0 - 1.0)
+            ctx.show_text(pct)
+
+        if self._label and left_w > 88.0:
+            ctx.set_source_rgba(*on_acc, 0.86)
+            te2 = ctx.text_extents(self._label)
+            ctx.move_to(14.0, h / 2.0 + te2.height / 2.0 - 1.0)
+            ctx.show_text(self._label)
+
+
+class HoldConfirmButton(Gtk.DrawingArea):
+    """Pure-Cairo destructive hold-to-confirm pill button (900ms press-and-hold)."""
+
+    def __init__(
+        self,
+        label: str,
+        on_confirm: Callable[[], None],
+        hold_ms: int = 900,
+        width: int = 160,
+        height: int = 34,
+    ) -> None:
+        super().__init__()
+        self._label = label
+        self._on_confirm = on_confirm
+        self._hold_ms = hold_ms
+        self._progress = 0.0
+        self._holding = False
+        self._timer_id = 0
+        self._start_us = 0
+        self.set_content_width(width)
+        self.set_content_height(height)
+        self.set_draw_func(self._draw)
+        self.set_cursor_from_name("pointer")
+
+        press = Gtk.GestureClick.new()
+        press.connect("pressed", self._on_press)
+        press.connect("released", self._on_release)
+        press.connect("cancel", self._on_cancel)
+        self.add_controller(press)
+
+    def _on_press(self, _g: Any, _n: int, _x: float, _y: float) -> None:
+        self._holding = True
+        self._start_us = GLib.get_monotonic_time()
+        if not self._timer_id:
+            self._timer_id = GLib.timeout_add(16, self._tick)
+
+    def _stop_timer(self) -> None:
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+
+    def _on_release(self, _g: Any, _n: int, _x: float, _y: float) -> None:
+        self._holding = False
+        self._progress = 0.0
+        self._stop_timer()
+        self.queue_draw()
+
+    def _on_cancel(self, _g: Any, _seq: Any) -> None:
+        self._on_release(_g, 0, 0, 0)
+
+    def _tick(self) -> bool:
+        if not self._holding:
+            self._timer_id = 0
+            return False
+        elapsed_ms = (GLib.get_monotonic_time() - self._start_us) / 1000.0
+        self._progress = min(1.0, elapsed_ms / self._hold_ms)
+        self.queue_draw()
+        if self._progress >= 1.0:
+            self._holding = False
+            self._progress = 0.0
+            self._timer_id = 0
+            self.queue_draw()
+            self._on_confirm()
+            return False
+        return True
+
+    def _draw(self, _a: Any, ctx: cairo.Context, w: int, h: int) -> None:
+        r = h / 2.0
+        draw_rrect(ctx, 1, 1, w - 2, h - 2, r)
+        ctx.set_source_rgba(0.88, 0.32, 0.39, 0.14)
+        ctx.fill_preserve()
+        ctx.set_source_rgba(0.88, 0.32, 0.39, 0.55)
+        ctx.set_line_width(1.2)
+        ctx.stroke()
+
+        if self._progress > 0.0:
+            ctx.save()
+            draw_rrect(ctx, 1, 1, w - 2, h - 2, r)
+            ctx.clip()
+            ctx.rectangle(0, 0, w * self._progress, h)
+            ctx.set_source_rgba(0.88, 0.32, 0.39, 0.85)
+            ctx.fill()
+            ctx.restore()
+
+        ctx.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(11.5)
+        txt = "Release…" if self._holding and self._progress > 0.85 else self._label
+        te = ctx.text_extents(txt)
+        if self._progress > 0.48:
+            ctx.set_source_rgb(1.0, 1.0, 1.0)
+        else:
+            ctx.set_source_rgb(0.92, 0.38, 0.44)
+        ctx.move_to((w - te.width) / 2.0 - te.x_bearing, (h - te.height) / 2.0 - te.y_bearing)
+        ctx.show_text(txt)
+
+
+def make_circle_badge(icon_name: str, cid: str) -> Gtk.Box:
+    box = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+    box.set_size_request(32, 32)
+    box.add_css_class("is-badge-circle")
+    box.add_css_class(f"is-badge-{cid}")
+    ico = Gtk.Image.new_from_icon_name(icon_name)
+    ico.set_pixel_size(15)
+    ico.set_halign(Gtk.Align.CENTER)
+    ico.set_valign(Gtk.Align.CENTER)
+    ico.set_hexpand(True)
+    box.append(ico)
+    return box
+
+
+def make_swatch_area(prof: dict[str, Any]) -> Gtk.DrawingArea:
+    da = Gtk.DrawingArea()
+    da.set_content_width(104)
+    da.set_content_height(26)
+    da.set_hexpand(True)
+    colors = [
+        prof.get("surface_bg", "#1E1E38"),
+        prof.get("hover_bg", "#262646"),
+        prof.get("accent_color", "#B8B4F2"),
+        prof.get("secondary_accent", prof.get("text_color", "#ECEBFF")),
+    ]
+
+    def draw(_a: Any, ctx: cairo.Context, _w: int, h: int) -> None:
+        cy = h / 2.0
+        for i, hx in enumerate(colors):
+            cx = 12.0 + i * 22.0
+            ctx.new_path()
+            ctx.arc(cx, cy, 9.0, 0, math.tau)
+            ctx.set_source_rgb(*hex_rgb_f(hx))
+            ctx.fill_preserve()
+            ctx.set_source_rgba(1.0, 1.0, 1.0, 0.22)
+            ctx.set_line_width(1.0)
+            ctx.stroke()
+
+    da.set_draw_func(draw)
+    return da
+
+
+class IronSettingsApp(Adw.Application):
+    def __init__(self, initial_page: str = "wallpaper") -> None:
+        super().__init__(application_id="org.moughit.ironsettings")
+        self.initial_page = resolve_section_id(initial_page)
+        self.active_page = self.initial_page
+        self.pal = palette_from_profile(load_profile_dict())
+        self.css_provider: Gtk.CssProvider | None = None
+        self.win: Adw.ApplicationWindow | None = None
+        self.toast_overlay: Adw.ToastOverlay | None = None
+        self.stack: Gtk.Stack | None = None
+        self.search_bar: Gtk.SearchBar | None = None
+        self.search_entry: Gtk.SearchEntry | None = None
+        self.search_box: Gtk.Box | None = None
+        self.nav_buttons: dict[str, Gtk.Button] = {}
+        self._syncing = False
+        self._iron_mod: Any = None
+        self._di_mod: Any = None
+        try:
+            self._iron_mod = load_module_from_path("iron_studio_mod", IRON_STUDIO_BIN)
+        except Exception:
+            pass
+        try:
+            self._di_mod = load_module_from_path("di_settings_mod", DI_SETTINGS_BIN)
+        except Exception:
+            pass
+
+        # Dynamic Island options
+        self.di_vis_opts = list(getattr(self._di_mod, "VISIBILITY_OPTIONS", [
+            ("always", "Always", "Keep visible even when windows overlap the top bar"),
+            ("smart", "Smart (Auto-Dodge)", "Dodge overlapping/maximized windows; peek on hover"),
+            ("minimal", "Minimal", "Compact time pill while idle; expands on hover or alert"),
+            ("hidden", "Hidden", "Stay hidden while idle; wake on media, alerts, or top-edge hover"),
+        ]))
+        self.di_shape_opts = list(getattr(self._di_mod, "SHAPE_OPTIONS", [
+            ("pill", "Floating Pill", "Rounded capsule floating below the top edge"),
+            ("notch", "Top Notch", "Flat top attached cleanly to the screen bezel"),
+            ("slim", "Slim Line", "Ultra-thin capsule line when idle; expands on hover"),
+        ]))
+        self.di_theme_opts = list(getattr(self._di_mod, "THEME_OPTIONS", [
+            ("pure_black", "Pure Black", "#050608", "#7fd1ff"),
+            ("ember_dark", "Ember Dark", "#140d0c", "#ff8a4c"),
+            ("vivid", "Vivid", "#110e24", "#c084fc"),
+            ("silver", "Silver", "#d8dee9", "#2563eb"),
+            ("modern", "Modern", "#0e1116", "#57e389"),
+            ("bento", "Bento", "#12151c", "#38bdf8"),
+            ("liquid_glass_lite", "Liquid Glass Lite", "#0a0f1a", "#7dd3fc"),
+            ("pylon_expressive", "Pylon Expressive", "#1a120e", "#e86f2c"),
+            ("pylon_lavender", "Pylon Lavender", "#1e1e38", "#b8b4f2"),
+            ("pylon_teal", "Pylon Teal", "#0d383d", "#72e5ef"),
+            ("pylon_berry", "Pylon Berry", "#4a2029", "#f6b0bb"),
+            ("pylon_garden", "Pylon Garden", "#f5f1ec", "#6d6257"),
+        ]))
+
+        # Widget refs
+        self.profile_grid: Gtk.Grid | None = None
+        self.living_light_sw: Gtk.Switch | None = None
+        self.sync_kde_sw: Gtk.Switch | None = None
+        self.radius_scale: Gtk.Scale | None = None
+        self.radius_val_lbl: Gtk.Label | None = None
+        self.accent_box: Gtk.Box | None = None
+        self.wifi_status_lbl: Gtk.Label | None = None
+        self.wifi_sw: Gtk.Switch | None = None
+        self.bt_sw: Gtk.Switch | None = None
+        self.bt_list_box: Gtk.Box | None = None
+        self.night_sw: Gtk.Switch | None = None
+        self.dnd_sw: Gtk.Switch | None = None
+        self.mute_btn: Gtk.Button | None = None
+        self.br_slider: PylonSlider | None = None
+        self.vol_slider: PylonSlider | None = None
+        self.mode_chips: dict[str, Gtk.Button] = {}
+        self.custom_state: dict[str, Any] = {}
+        self.blur_banner: Gtk.Box | None = None
+        self.gallery_btns: dict[str, Gtk.Button] = {}
+        self.edit_widgets_sw: Gtk.Switch | None = None
+
+        # DI refs
+        self.di_cfg: dict[str, Any] = {}
+        self.di_theme_btns: dict[str, Gtk.Button] = {}
+        self.di_vis_row: Adw.ComboRow | None = None
+        self.di_shape_row: Adw.ComboRow | None = None
+        self.di_lang_row: Adw.ComboRow | None = None
+        self.di_greet_sw: Gtk.Switch | None = None
+        self.di_ai_auto_sw: Gtk.Switch | None = None
+        self.di_ai_badge_sw: Gtk.Switch | None = None
+        self.di_ai_pref_row: Adw.ComboRow | None = None
+        self.di_ai_status_lbl: Gtk.Label | None = None
+        self.di_ai_keys: list[str] = ["auto"]
+        self.di_note_buf: Gtk.TextBuffer | None = None
+
+        # Lockscreen refs
+        self.lock_cfg: dict[str, Any] = {
+            "preset": "pylon-rounded",
+            "fontFamily": "Inter",
+            "clockWeight": "Bold",
+            "clockScale": 100,
+            "scrimOpacity": 38,
+            "greetingEnabled": True,
+            "accentColor": self.pal["accent"],
+        }
+        self.lock_wp_path: str = ""
+        self.lock_wp_surface: Any = None
+        self.lock_preview_da: Gtk.DrawingArea | None = None
+        self.lock_lbl: Gtk.Label | None = None
+        self.wp_lbl: Gtk.Label | None = None
+        self.lock_chips: dict[str, Gtk.Button] = {}
+        self.lock_font_row: Adw.ComboRow | None = None
+        self.lock_fonts: list[str] = []
+        self.lock_weight_row: Adw.ComboRow | None = None
+        self.lock_scale_adj: Gtk.Adjustment | None = None
+        self.lock_scale_lbl: Gtk.Label | None = None
+        self.lock_scrim_adj: Gtk.Adjustment | None = None
+        self.lock_scrim_lbl: Gtk.Label | None = None
+        self.lock_greet_sw: Gtk.Switch | None = None
+
+    # ===== PLASMA DBUS HELPERS (uses iron-studio Python dbus, avoids MAX_ARG_STRLEN) =====
+    def _plasma_eval(self, js: str) -> str:
+        if self._iron_mod and hasattr(self._iron_mod, "plasma_eval"):
+            try:
+                return str(self._iron_mod.plasma_eval(js) or "")
+            except Exception:
+                pass
+        rc, out = run_cmd(["qdbus6", "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", js])
+        return out if rc == 0 else ""
+
+    def _read_di_cfg(self) -> dict[str, Any]:
+        js = (
+            "var out = {islandVisibilityMode:'smart', islandShape:'pill', themePreset:'pure_black',"
+            " greetingEnabled:true, hideWhenIdle:false, language:'auto',"
+            " aiAutoDetect:true, aiPreferredTool:'auto', aiCompactBadge:true};"
+            "desktops().forEach(function (d) {"
+            "  d.widgets().forEach(function (w) {"
+            "    if (w.type === 'org.eslam.dynamicisland') {"
+            "      w.currentConfigGroup = ['General'];"
+            "      out.islandVisibilityMode = String(w.readConfig('islandVisibilityMode', 'smart') || 'smart');"
+            "      out.islandShape = String(w.readConfig('islandShape', 'pill') || 'pill');"
+            "      out.themePreset = String(w.readConfig('themePreset', 'pure_black') || 'pure_black');"
+            "      out.language = String(w.readConfig('language', 'auto') || 'auto');"
+            "      out.greetingEnabled = (String(w.readConfig('greetingEnabled', 'true')) !== 'false');"
+            "      out.hideWhenIdle = (String(w.readConfig('hideWhenIdle', 'false')) === 'true');"
+            "      out.aiAutoDetect = (String(w.readConfig('aiAutoDetect', 'true')) !== 'false');"
+            "      out.aiPreferredTool = String(w.readConfig('aiPreferredTool', 'auto') || 'auto');"
+            "      out.aiCompactBadge = (String(w.readConfig('aiCompactBadge', 'true')) !== 'false');"
+            "    }"
+            "  });"
+            "});"
+            "print(JSON.stringify(out));"
+        )
+        raw = self._plasma_eval(js)
+        try:
+            d = json.loads(raw) if raw else {}
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+        return {
+            "islandVisibilityMode": "smart",
+            "islandShape": "pill",
+            "themePreset": "pure_black",
+            "language": "auto",
+            "greetingEnabled": True,
+            "hideWhenIdle": False,
+            "aiAutoDetect": True,
+            "aiPreferredTool": "auto",
+            "aiCompactBadge": True,
+        }
+
+    def _write_di_cfg(self, updates: dict[str, Any]) -> None:
+        if "islandVisibilityMode" in updates:
+            updates["hideWhenIdle"] = (updates["islandVisibilityMode"] == "hidden")
+        stmts = []
+        for k, v in updates.items():
+            js_val = ("true" if v else "false") if isinstance(v, bool) else json.dumps(str(v))
+            stmts.append(f"w.writeConfig({json.dumps(k)}, {js_val});")
+        body = " ".join(stmts)
+        self._plasma_eval(
+            "desktops().forEach(function (d) {"
+            "  d.widgets().forEach(function (w) {"
+            "    if (w.type === 'org.eslam.dynamicisland') {"
+            "      w.currentConfigGroup = ['General'];"
+            f"     {body}"
+            "    }"
+            "  });"
+            "});"
+        )
+
+    def _open_di_plasma_dialog(self) -> None:
+        self._plasma_eval(
+            "desktops().forEach(function (d) {"
+            "  d.widgets().forEach(function (w) {"
+            "    if (w.type === 'org.eslam.dynamicisland') {"
+            "      w.currentConfigGroup = ['General'];"
+            "      w.writeConfig('openSettingsRequest', String(Date.now()));"
+            "    }"
+            "  });"
+            "});"
+        )
+
+    def _open_controlcenter_edit_tiles(self) -> None:
+        self._plasma_eval(
+            "panels().forEach(function (p) {"
+            "  p.widgets().forEach(function (w) {"
+            "    if (w.type === 'org.moughit.controlcenter') {"
+            "      w.currentConfigGroup = ['General'];"
+            "      w.writeConfig('activeView', 'edit');"
+            "    }"
+            "  });"
+            "});"
+        )
+        self._toast("Opened Control Center tile editor")
+
+    # ===== THEME / LIFECYCLE =====
+    def _reload_palette_css(self, pid: str | None = None) -> None:
+        self.pal = palette_from_profile(load_profile_dict(pid))
+        sm = Adw.StyleManager.get_default()
+        sm.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT if self.pal["is_light"] else Adw.ColorScheme.FORCE_DARK)
+        if not self.css_provider:
+            self.css_provider = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), self.css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        self.css_provider.load_from_string(make_settings_css(self.pal, self.di_theme_opts))
+
+    def _toast(self, msg: str) -> None:
+        if self.toast_overlay:
+            self.toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        GLib.set_prgname("iron-settings")
+        GLib.set_application_name("Iron Settings")
+        Gtk.Window.set_default_icon_name("preferences-system")
+        self._reload_palette_css()
+
+    def do_activate(self) -> None:
+        if self.win:
+            self.win.present()
+            return
+
+        if self._iron_mod:
+            try:
+                self.custom_state = self._iron_mod.IronConfigEngine.read_state()
+            except Exception:
+                self.custom_state = {}
+        self.di_cfg = self._read_di_cfg()
+
+        self.win = Adw.ApplicationWindow(application=self, title="Iron Settings")
+        self.win.set_default_size(1120, 780)
+        self.win.set_size_request(860, 580)
+
+        self.toast_overlay = Adw.ToastOverlay()
+        self.win.set_content(self.toast_overlay)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.toast_overlay.set_child(outer)
+
+        # Header Bar with expandable Search
+        hb = Adw.HeaderBar()
+        title_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        t_lbl = Gtk.Label(label="Iron Settings")
+        t_lbl.add_css_class("heading")
+        title_box.append(t_lbl)
+        hb.set_title_widget(title_box)
+
+        search_toggle = Gtk.ToggleButton(icon_name="system-search-symbolic", tooltip_text="Search all settings")
+        search_toggle.add_css_class("flat")
+        hb.pack_end(search_toggle)
+        outer.append(hb)
+
+        self.search_bar = Gtk.SearchBar()
+        self.search_entry = Gtk.SearchEntry(placeholder_text="Search Wi-Fi, profiles, dock, Dynamic Island, lock screen, KDE…")
+        self.search_entry.set_width_chars(44)
+        self.search_entry.add_css_class("is-search-entry")
+        self.search_bar.set_child(self.search_entry)
+        self.search_bar.connect_entry(self.search_entry)
+        search_toggle.bind_property("active", self.search_bar, "search-mode-enabled", 0)
+        self.search_entry.connect("search-changed", self._on_search_changed)
+        outer.append(self.search_bar)
+
+        self.search_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.search_box.set_margin_start(24)
+        self.search_box.set_margin_end(24)
+        self.search_box.set_margin_top(6)
+        self.search_box.set_margin_bottom(6)
+        self.search_box.set_visible(False)
+        outer.append(self.search_box)
+
+        # Main split: 3-group Rounded Sidebar + Crossfade Stack
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, vexpand=True)
+        outer.append(body)
+
+        sidebar_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        sidebar_scroll.set_size_request(264, -1)
+        sidebar_scroll.add_css_class("is-sidebar")
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sidebar.set_margin_top(10)
+        sidebar.set_margin_bottom(16)
+        sidebar.set_margin_start(12)
+        sidebar.set_margin_end(12)
+        sidebar_scroll.set_child(sidebar)
+        body.append(sidebar_scroll)
+
+        for gi_idx, (grp_title, items) in enumerate(SIDEBAR_GROUPS):
+            gl = Gtk.Label(label=grp_title, xalign=0)
+            gl.add_css_class("is-group-label")
+            if gi_idx > 0:
+                gl.set_margin_top(8)
+            sidebar.append(gl)
+            for cid, label, icon_name, _bbg, _bfg in items:
+                btn = Gtk.Button()
+                btn.add_css_class("is-nav-row")
+                btn.set_vexpand(False)
+                btn.set_valign(Gtk.Align.START)
+                row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+                row.append(make_circle_badge(icon_name, cid))
+                lbl = Gtk.Label(label=label, xalign=0.0, halign=Gtk.Align.START, hexpand=True)
+                row.append(lbl)
+                btn.set_child(row)
+                btn.connect("clicked", lambda _b, c=cid: self._select_page(c))
+                sidebar.append(btn)
+                self.nav_buttons[cid] = btn
+
+        self.stack = Gtk.Stack(hexpand=True, vexpand=True)
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(220)
+        body.append(self.stack)
+
+        # Build all 9 sections
+        self.stack.add_named(self._wrap_page(self._build_network_page()), "network")
+        self.stack.add_named(self._wrap_page(self._build_devices_page()), "devices")
+        self.stack.add_named(self._wrap_page(self._build_display_page()), "display")
+        self.stack.add_named(self._wrap_page(self._build_wallpaper_page()), "wallpaper")
+        self.stack.add_named(self._wrap_page(self._build_desktop_dock_page()), "desktop-dock")
+        self.stack.add_named(self._wrap_page(self._build_dynamic_island_page()), "dynamic-island")
+        self.stack.add_named(self._wrap_page(self._build_lockscreen_page()), "lockscreen")
+        self.stack.add_named(self._wrap_page(self._build_notifications_page()), "notifications")
+        self.stack.add_named(self._wrap_page(self._build_system_page()), "system")
+
+        self._select_page(self.initial_page)
+        self._refresh_live_state()
+        self._profile_sig = self._active_profile_sig()
+        GLib.timeout_add(1500, self._check_profile_change)
+        self.win.present()
+
+    @staticmethod
+    def _active_profile_sig() -> tuple[int, int, str]:
+        try:
+            if ACTIVE_PROFILE_FILE.is_file():
+                st = ACTIVE_PROFILE_FILE.stat()
+                return (st.st_mtime_ns, st.st_size, ACTIVE_PROFILE_FILE.read_text(encoding="utf-8").strip())
+        except Exception:
+            pass
+        return (0, 0, "")
+
+    def _check_profile_change(self) -> bool:
+        if not self.win or not self.win.get_visible():
+            return True
+        sig = self._active_profile_sig()
+        if sig != getattr(self, "_profile_sig", None) and sig[2]:
+            self._profile_sig = sig
+            pid = sig[2]
+            self._reload_palette_css(pid)
+            for w in (self.br_slider, self.vol_slider, self.lock_preview_da):
+                if w:
+                    w.queue_draw()
+            if self.living_light_sw:
+                self._syncing = True
+                self.living_light_sw.set_active(pid == "pylon-garden")
+                self._syncing = False
+            if self.radius_scale:
+                self._syncing = True
+                self.radius_scale.set_value(self.pal["radius"])
+                if self.radius_val_lbl:
+                    self.radius_val_lbl.set_text(f"{self.pal['radius']}px")
+                self._syncing = False
+            self._populate_accent_swatches()
+            self._populate_profile_grid()
+        return True
+
+    def _wrap_page(self, content: Gtk.Widget) -> Gtk.ScrolledWindow:
+        sc = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, hexpand=True, vexpand=True)
+        content.set_margin_top(22)
+        content.set_margin_bottom(32)
+        content.set_margin_start(28)
+        content.set_margin_end(28)
+        sc.set_child(content)
+        return sc
+
+    def _combo_wrap(self, row: Adw.ComboRow) -> Gtk.ListBox:
+        lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        lb.add_css_class("is-combo-list")
+        lb.append(row)
+        return lb
+
+    def _page_header(self, title: str, subtitle: str) -> Gtk.Box:
+        b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        t = Gtk.Label(label=title, xalign=0)
+        t.add_css_class("is-title")
+        s = Gtk.Label(label=subtitle, xalign=0, wrap=True)
+        s.add_css_class("is-muted")
+        b.append(t)
+        b.append(s)
+        return b
+
+    def _card(self) -> Gtk.Box:
+        c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        c.add_css_class("is-card")
+        return c
+
+    def _row_line(self, title: str, subtitle: str, trailing: Gtk.Widget) -> Gtk.Box:
+        r = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        tb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        tl = Gtk.Label(label=title, xalign=0)
+        tl.add_css_class("heading")
+        tb.append(tl)
+        if subtitle:
+            sl = Gtk.Label(label=subtitle, xalign=0, wrap=True)
+            sl.add_css_class("is-muted")
+            tb.append(sl)
+        r.append(tb)
+        r.append(trailing)
+        return r
+
+    def _select_page(self, cid: str) -> None:
+        cid = resolve_section_id(cid)
+        self.active_page = cid
+        if self.stack:
+            self.stack.set_visible_child_name(cid)
+        for k, btn in self.nav_buttons.items():
+            btn.remove_css_class("is-nav-row-active")
+            if k == cid:
+                btn.add_css_class("is-nav-row-active")
+        if cid == "desktop-dock":
+            self._refresh_blur_banner()
+            self._refresh_gallery_buttons()
+        elif cid == "dynamic-island":
+            self._refresh_ai_tools(False)
+        elif cid == "lockscreen":
+            self._refresh_lockscreen()
+
+    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        assert self.search_box is not None
+        while child := self.search_box.get_first_child():
+            self.search_box.remove(child)
+        q = entry.get_text().strip().lower()
+        if not q:
+            self.search_box.set_visible(False)
+            return
+        hits = [x for x in SEARCH_INDEX if q in x[0].lower() or q in x[2].lower() or q in x[1].lower()][:8]
+        if not hits:
+            self.search_box.set_visible(False)
+            return
+        for title, target, desc in hits:
+            b = Gtk.Button()
+            b.add_css_class("is-search-row")
+            bx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            tl = Gtk.Label(label=title, xalign=0)
+            tl.add_css_class("heading")
+            dl = Gtk.Label(label=desc, xalign=0)
+            dl.add_css_class("is-muted")
+            bx.append(tl)
+            bx.append(dl)
+            b.set_child(bx)
+            b.connect("clicked", lambda _b, tgt=target: self._activate_search(tgt))
+            self.search_box.append(b)
+        self.search_box.set_visible(True)
+
+    def _activate_search(self, target: str) -> None:
+        if self.search_bar:
+            self.search_bar.set_search_mode(False)
+        if self.search_entry:
+            self.search_entry.set_text("")
+        if target.startswith("kcm:"):
+            spawn_detached(["kcmshell6", target[4:]])
+        elif target.startswith("app:"):
+            spawn_detached([target[4:]])
+        else:
+            self._select_page(target)
+
+    # ===== PAGE 1: NETWORK & INTERNET =====
+    def _build_network_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.append(self._page_header("Network & Internet", "Wi-Fi radio, active connection, and quick KDE deep-links"))
+
+        c = self._card()
+        self.wifi_sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.wifi_sw.connect("state-set", self._on_wifi_toggle)
+        c.append(self._row_line("Wi-Fi", "Enable or disable wireless radio", self.wifi_sw))
+
+        self.wifi_status_lbl = Gtk.Label(label="Checking connection…", xalign=0)
+        self.wifi_status_lbl.add_css_class("is-muted")
+        c.append(self.wifi_status_lbl)
+
+        btns = Gtk.Box(spacing=10)
+        rb = Gtk.Button(label="Refresh")
+        rb.add_css_class("is-tonal-btn")
+        rb.connect("clicked", lambda _b: self._refresh_network())
+        kb = Gtk.Button(label="Open Network Settings")
+        kb.add_css_class("is-pill-btn")
+        kb.connect("clicked", lambda _b: spawn_detached(["kcmshell6", "kcm_networkmanagement"]))
+        btns.append(rb)
+        btns.append(kb)
+        c.append(btns)
+        page.append(c)
+        return page
+
+    # ===== PAGE 2: CONNECTED DEVICES =====
+    def _build_devices_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.append(self._page_header("Connected Devices", "Bluetooth power and paired device connections"))
+
+        c = self._card()
+        self.bt_sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.bt_sw.connect("state-set", self._on_bt_toggle)
+        c.append(self._row_line("Bluetooth", "Power Bluetooth adapter on or off", self.bt_sw))
+        page.append(c)
+
+        hdr = Gtk.Label(label="PAIRED DEVICES", xalign=0)
+        hdr.add_css_class("is-section")
+        page.append(hdr)
+
+        self.bt_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        page.append(self.bt_list_box)
+
+        kb = Gtk.Button(label="Open Bluetooth Settings", halign=Gtk.Align.START)
+        kb.add_css_class("is-pill-btn")
+        kb.connect("clicked", lambda _b: spawn_detached(["kcmshell6", "kcm_bluetooth"]))
+        page.append(kb)
+        return page
+
+    # ===== PAGE 3: DISPLAY & SOUND =====
+    def _build_display_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.append(self._page_header("Display & Sound", "Pylon Expressive split-gap sliders, Night Light & audio controls"))
+
+        c = self._card()
+        lbl_b = Gtk.Label(label="BRIGHTNESS", xalign=0)
+        lbl_b.add_css_class("is-section")
+        c.append(lbl_b)
+        self.br_slider = PylonSlider(0.8, lambda: self.pal, self._set_brightness, "Screen")
+        c.append(self.br_slider)
+
+        self.night_sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.night_sw.connect("state-set", self._on_night_toggle)
+        c.append(self._row_line("Night Light", "Warm screen color temperature (zero shader overhead)", self.night_sw))
+        page.append(c)
+
+        c2 = self._card()
+        lbl_v = Gtk.Label(label="VOLUME", xalign=0)
+        lbl_v.add_css_class("is-section")
+        c2.append(lbl_v)
+        self.vol_slider = PylonSlider(0.5, lambda: self.pal, self._set_volume, "Master")
+        c2.append(self.vol_slider)
+
+        row = Gtk.Box(spacing=10)
+        self.mute_btn = Gtk.Button(label="Toggle Mute")
+        self.mute_btn.add_css_class("is-tonal-btn")
+        self.mute_btn.connect("clicked", self._on_mute_click)
+        disp_btn = Gtk.Button(label="Display Settings")
+        disp_btn.add_css_class("is-tonal-btn")
+        disp_btn.connect("clicked", lambda _b: spawn_detached(["kcmshell6", "kcm_kscreen"]))
+        snd_btn = Gtk.Button(label="Audio Mixer")
+        snd_btn.add_css_class("is-pill-btn")
+        snd_btn.connect("clicked", lambda _b: spawn_detached(["kcmshell6", "kcm_pulseaudio"]))
+        row.append(self.mute_btn)
+        row.append(disp_btn)
+        row.append(snd_btn)
+        c2.append(row)
+        page.append(c2)
+        return page
+
+    # ===== PAGE 4: WALLPAPER & STYLE (merged Iron Studio + Iron Settings) =====
+    def _build_wallpaper_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.append(self._page_header("Wallpaper & Style", "1-click full-system Pylon profiles synced across Plasma, Qt, GTK, Weather, Files & Gallery"))
+
+        sw_card = self._card()
+        self.living_light_sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.living_light_sw.set_active(load_active_profile_id() == "pylon-garden")
+        self.living_light_sw.connect("state-set", self._on_living_light_toggle)
+        sw_card.append(self._row_line("Living Light", "Switch between Pylon Garden (light) and Pylon Lavender (dark)", self.living_light_sw))
+
+        sync_on = True
+        try:
+            if SETTINGS_JSON.is_file():
+                sync_on = bool(json.loads(SETTINGS_JSON.read_text(encoding="utf-8")).get("sync_kde_style", True))
+        except Exception:
+            pass
+        self.sync_kde_sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.sync_kde_sw.set_active(sync_on)
+        self.sync_kde_sw.connect("state-set", self._on_sync_kde_toggle)
+        sw_card.append(self._row_line("Sync KDE System Settings Style", "Propagate Kvantum widgetStyle & Tela-circle icon theme", self.sync_kde_sw))
+
+        # UI Radius slider
+        rad_row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        rad_lbl_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        rad_t = Gtk.Label(label="UI Corner Radius", xalign=0)
+        rad_t.add_css_class("heading")
+        rad_s = Gtk.Label(label="Saved to active profile & applied across apps", xalign=0)
+        rad_s.add_css_class("is-muted")
+        rad_lbl_box.append(rad_t)
+        rad_lbl_box.append(rad_s)
+        rad_lbl_box.set_size_request(240, -1)
+        self.radius_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 12, 26, 1)
+        self.radius_scale.set_draw_value(False)
+        self.radius_scale.set_hexpand(True)
+        self.radius_scale.set_value(self.pal["radius"])
+        self.radius_val_lbl = Gtk.Label(label=f"{self.pal['radius']}px")
+        self.radius_val_lbl.add_css_class("is-value-pill")
+        self.radius_scale.connect("value-changed", self._on_radius_changed)
+        apply_rad_btn = Gtk.Button(label="Apply")
+        apply_rad_btn.add_css_class("is-tonal-btn")
+        apply_rad_btn.connect("clicked", self._on_apply_radius)
+        rad_row.append(rad_lbl_box)
+        rad_row.append(self.radius_scale)
+        rad_row.append(self.radius_val_lbl)
+        rad_row.append(apply_rad_btn)
+        sw_card.append(rad_row)
+
+        # Quick accent swatches
+        acc_row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        acc_lbl = Gtk.Label(label="Quick Accent", xalign=0)
+        acc_lbl.add_css_class("heading")
+        acc_lbl.set_hexpand(True)
+        self.accent_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        self._populate_accent_swatches()
+        acc_row.append(acc_lbl)
+        acc_row.append(self.accent_box)
+        sw_card.append(acc_row)
+
+        # Action pills
+        wp_row = Gtk.Box(spacing=10)
+        wp_btn = Gtk.Button(label="Change Desktop Wallpaper…")
+        wp_btn.add_css_class("is-tonal-btn")
+        wp_btn.connect("clicked", self._on_pick_desktop_wallpaper)
+        save_btn = Gtk.Button(label="Save Custom Profile…")
+        save_btn.add_css_class("is-pill-btn")
+        save_btn.connect("clicked", self._on_open_save_profile_dialog)
+        wp_row.append(wp_btn)
+        wp_row.append(save_btn)
+        sw_card.append(wp_row)
+        page.append(sw_card)
+
+        hdr = Gtk.Label(label="PROFILES", xalign=0)
+        hdr.add_css_class("is-section")
+        page.append(hdr)
+
+        self.profile_grid = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True)
+        page.append(self.profile_grid)
+        self._populate_profile_grid()
+        return page
+
+    def _populate_accent_swatches(self) -> None:
+        if not self.accent_box:
+            return
+        while child := self.accent_box.get_first_child():
+            self.accent_box.remove(child)
+        cur = self.pal["accent"].lower()
+        for i, hx in enumerate(ACCENT_SWATCHES):
+            b = Gtk.Button(tooltip_text=hx)
+            b.add_css_class("is-accent-dot")
+            b.add_css_class(f"is-accent-swatch-{i}")
+            if hx.lower() == cur:
+                b.add_css_class("is-accent-dot-active")
+            b.connect("clicked", lambda _b, c=hx: self._apply_quick_accent(c))
+            self.accent_box.append(b)
+
+    def _on_radius_changed(self, sc: Gtk.Scale) -> None:
+        v = int(round(sc.get_value()))
+        if self.radius_val_lbl:
+            self.radius_val_lbl.set_text(f"{v}px")
+
+    def _on_apply_radius(self, _b: Gtk.Button) -> None:
+        if not self.radius_scale:
+            return
+        v = int(round(self.radius_scale.get_value()))
+        pid = load_active_profile_id()
+        pf = PROFILES_DIR / f"{pid}.json"
+        if not pf.is_file():
+            return
+        try:
+            d = json.loads(pf.read_text(encoding="utf-8"))
+            d["uiRadius"] = v
+            pf.write_text(json.dumps(d, indent=4), encoding="utf-8")
+            self._apply_profile_async(pid, None, None)
+        except Exception as exc:
+            self._toast(f"Radius error: {exc}")
+
+    def _apply_quick_accent(self, hx: str) -> None:
+        pid = load_active_profile_id()
+        pf = PROFILES_DIR / f"{pid}.json"
+        if not pf.is_file():
+            return
+        try:
+            d = json.loads(pf.read_text(encoding="utf-8"))
+            d["accent_color"] = hx
+            pf.write_text(json.dumps(d, indent=4), encoding="utf-8")
+            self._apply_profile_async(pid, None, None)
+        except Exception as exc:
+            self._toast(f"Accent error: {exc}")
+
+    def _on_pick_desktop_wallpaper(self, _b: Gtk.Button) -> None:
+        if not self.win:
+            return
+        dlg = Gtk.FileDialog(title="Choose Desktop Wallpaper")
+        flt = Gtk.FileFilter()
+        flt.set_name("Images")
+        for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+            flt.add_pattern(pat)
+        dlg.set_default_filter(flt)
+
+        def done(d: Gtk.FileDialog, res: Any) -> None:
+            try:
+                f = d.open_finish(res)
+                if f:
+                    path = f.get_path()
+                    if path:
+                        rc, _o = run_cmd(["plasma-apply-wallpaperimage", path], timeout=10.0)
+                        self._toast("Desktop wallpaper updated" if rc == 0 else "Failed to set wallpaper")
+            except Exception:
+                pass
+
+        dlg.open(self.win, None, done)
+
+    def _on_open_save_profile_dialog(self, _b: Gtk.Button) -> None:
+        if not self.win or not self._iron_mod:
+            self._toast("Iron Studio backend unavailable")
+            return
+        dlg = Adw.Dialog(title="Save Custom Profile", content_width=380, content_height=220)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+        lbl = Gtk.Label(label="Save your current desktop palette, dock, and bar settings as a custom profile.", xalign=0, wrap=True)
+        lbl.add_css_class("is-muted")
+        box.append(lbl)
+        entry = Gtk.Entry(placeholder_text="e.g. Midnight Amber")
+        entry.add_css_class("is-entry")
+        box.append(entry)
+        row = Gtk.Box(spacing=10, halign=Gtk.Align.END)
+        cancel_b = Gtk.Button(label="Cancel")
+        cancel_b.add_css_class("is-tonal-btn")
+        cancel_b.connect("clicked", lambda _x: dlg.close())
+        save_b = Gtk.Button(label="Save Profile")
+        save_b.add_css_class("is-pill-btn")
+
+        def do_save(_x: Any) -> None:
+            nm = entry.get_text().strip()
+            if not nm:
+                self._toast("Enter a profile name first")
+                return
+            try:
+                p = self._iron_mod.ProfileManager.save_current_as_profile(nm)
+                dlg.close()
+                self._populate_profile_grid()
+                self._toast(f"Saved custom profile: {p.get('name', nm)}")
+            except Exception as exc:
+                self._toast(f"Save error: {exc}")
+
+        save_b.connect("clicked", do_save)
+        entry.connect("activate", do_save)
+        row.append(cancel_b)
+        row.append(save_b)
+        box.append(row)
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        tv.set_content(box)
+        dlg.set_child(tv)
+        dlg.present(self.win)
+
+    def _populate_profile_grid(self) -> None:
+        if not self.profile_grid:
+            return
+        while child := self.profile_grid.get_first_child():
+            self.profile_grid.remove(child)
+        active_id = load_active_profile_id()
+        for idx, prof in enumerate(list_all_profiles()):
+            pid = prof["id"]
+            is_act = (pid == active_id)
+            is_custom = pid not in BUILTIN_PROFILES
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card.add_css_class("is-prof-card-active" if is_act else "is-prof-card")
+
+            top = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+            top.append(make_swatch_area(prof))
+            if is_act:
+                badge = Gtk.Label(label="Active")
+                badge.add_css_class("is-active-badge")
+                top.append(badge)
+            elif is_custom:
+                badge = Gtk.Label(label="Custom")
+                badge.add_css_class("is-value-pill")
+                top.append(badge)
+            card.append(top)
+
+            nm = Gtk.Label(label=prof.get("name", pid), xalign=0)
+            nm.add_css_class("heading")
+            card.append(nm)
+
+            meta = f"{prof.get('qtStyle', 'Breeze')} · r{prof.get('uiRadius', 20)}px"
+            ml = Gtk.Label(label=meta, xalign=0)
+            ml.add_css_class("is-muted")
+            card.append(ml)
+
+            prog = Gtk.ProgressBar()
+            prog.add_css_class("is-inline-progress")
+            prog.set_visible(False)
+
+            btn_row = Gtk.Box(spacing=8)
+            btn = Gtk.Button(label="Re-apply" if is_act else "Apply", hexpand=True)
+            btn.add_css_class("is-tonal-btn" if is_act else "is-pill-btn")
+            btn.connect("clicked", lambda _b, p=pid, bt=btn, pg=prog: self._apply_profile_async(p, bt, pg))
+            btn_row.append(btn)
+            if is_custom and not is_act and self._iron_mod:
+                hdel = HoldConfirmButton(
+                    "Hold: Del",
+                    lambda p=pid: self._delete_custom_profile(p),
+                    width=88,
+                    height=32,
+                )
+                btn_row.append(hdel)
+            card.append(btn_row)
+            card.append(prog)
+            self.profile_grid.attach(card, idx % 3, idx // 3, 1, 1)
+
+    def _delete_custom_profile(self, pid: str) -> None:
+        if not self._iron_mod:
+            return
+        try:
+            self._iron_mod.ProfileManager.delete_profile(pid)
+            self._populate_profile_grid()
+            self._toast(f"Deleted profile: {pid}")
+        except Exception as exc:
+            self._toast(f"Delete error: {exc}")
+
+    def _apply_profile_async(self, pid: str, btn: Gtk.Button | None, prog: Gtk.ProgressBar | None) -> None:
+        if btn:
+            btn.set_sensitive(False)
+            btn.set_label("Applying…")
+        if prog:
+            prog.set_visible(True)
+            prog.pulse()
+
+        def worker() -> None:
+            err = ""
+            try:
+                if self._iron_mod:
+                    self._iron_mod.ProfileManager.apply_profile(pid, sync_mode=False)
+                else:
+                    subprocess.run([str(IRON_STUDIO_BIN), "--apply-profile", pid], check=True)
+            except Exception as exc:
+                err = str(exc)
+            GLib.idle_add(self._after_profile_apply, pid, btn, prog, err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _after_profile_apply(self, pid: str, btn: Gtk.Button | None, prog: Gtk.ProgressBar | None, err: str) -> bool:
+        if prog:
+            prog.set_visible(False)
+        if btn:
+            btn.set_sensitive(True)
+        if err:
+            self._toast(f"Failed: {err[:80]}")
+            self._populate_profile_grid()
+            return False
+        self._reload_palette_css(pid)
+        for w in (self.br_slider, self.vol_slider, self.lock_preview_da):
+            if w:
+                w.queue_draw()
+        if self.living_light_sw:
+            self._syncing = True
+            self.living_light_sw.set_active(pid == "pylon-garden")
+            self._syncing = False
+        self._populate_accent_swatches()
+        self._populate_profile_grid()
+        self._toast(f"Applied {self.pal['name']}")
+        return False
+
+    # ===== PAGE 5: DESKTOP & DOCK (merged Iron Studio Dock + Top Bar + Widgets) =====
+    def _build_desktop_dock_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.append(self._page_header("Desktop & Dock", "Smooth Dock geometry, top bar styling, Control Center tiles & desktop widgets"))
+
+        # KWin safety banner (shown only if blur/translucency enabled)
+        self.blur_banner = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        self.blur_banner.add_css_class("is-banner-warn")
+        b_lbl = Gtk.Label(
+            label="Warning: KWin Blur or Translucency is enabled — this spikes kwin_wayland CPU on nouveau.",
+            xalign=0, wrap=True, hexpand=True,
+        )
+        b_btn = Gtk.Button(label="Turn Off Blur")
+        b_btn.add_css_class("is-pill-btn")
+        b_btn.connect("clicked", self._on_disable_blur)
+        self.blur_banner.append(b_lbl)
+        self.blur_banner.append(b_btn)
+        self.blur_banner.set_visible(False)
+        page.append(self.blur_banner)
+
+        st = self.custom_state or {}
+
+        # Smooth Dock card
+        dock_card = self._card()
+        dl = Gtk.Label(label="SMOOTH DOCK", xalign=0)
+        dl.add_css_class("is-section")
+        dock_card.append(dl)
+
+        pos_row = Adw.ComboRow(title="Position")
+        pos_keys = [k for k, _ in DOCK_POSITIONS]
+        pos_row.set_model(Gtk.StringList.new([lbl for _, lbl in DOCK_POSITIONS]))
+        cur_pos = str(st.get("dock_position", "bottom"))
+        pos_row.set_selected(pos_keys.index(cur_pos) if cur_pos in pos_keys else 0)
+        pos_row.connect("notify::selected", lambda r, _p: self.custom_state.__setitem__("dock_position", pos_keys[r.get_selected()]))
+        dock_card.append(self._combo_wrap(pos_row))
+
+        vis_row = Adw.ComboRow(title="Visibility")
+        vis_keys = [k for k, _ in DOCK_HIDING]
+        vis_row.set_model(Gtk.StringList.new([lbl for _, lbl in DOCK_HIDING]))
+        cur_vis = str(st.get("dock_visibility", "dodgewindows"))
+        vis_row.set_selected(vis_keys.index(cur_vis) if cur_vis in vis_keys else 0)
+        vis_row.connect("notify::selected", lambda r, _p: self.custom_state.__setitem__("dock_visibility", vis_keys[r.get_selected()]))
+        dock_card.append(self._combo_wrap(vis_row))
+
+        sw_flt = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(st.get("dock_floating", True)))
+        sw_flt.connect("state-set", lambda _s, v: (self.custom_state.__setitem__("dock_floating", v), False)[1])
+        dock_card.append(self._row_line("Floating Pill", "Detach dock slightly from screen edge", sw_flt))
+
+        # Icon size 36..64
+        icon_row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        icon_lbl = Gtk.Label(label="Icon Size", xalign=0)
+        icon_lbl.add_css_class("heading")
+        icon_lbl.set_size_request(140, -1)
+        icon_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 36, 64, 2)
+        icon_sc.set_draw_value(False)
+        icon_sc.set_hexpand(True)
+        cur_isz = int(st.get("dock_icon_size", 48) or 48)
+        icon_sc.set_value(cur_isz)
+        icon_val = Gtk.Label(label=f"{cur_isz}px")
+        icon_val.add_css_class("is-value-pill")
+        icon_sc.connect("value-changed", lambda sc: (
+            self.custom_state.__setitem__("dock_icon_size", int(round(sc.get_value()))),
+            icon_val.set_text(f"{int(round(sc.get_value()))}px"),
+        ))
+        icon_row.append(icon_lbl)
+        icon_row.append(icon_sc)
+        icon_row.append(icon_val)
+        dock_card.append(icon_row)
+
+        # Corner radius 10..32
+        drad_row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        drad_lbl = Gtk.Label(label="Corner Radius", xalign=0)
+        drad_lbl.add_css_class("heading")
+        drad_lbl.set_size_request(140, -1)
+        drad_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 10, 32, 1)
+        drad_sc.set_draw_value(False)
+        drad_sc.set_hexpand(True)
+        cur_drad = int(st.get("dock_radius", 22) or 22)
+        drad_sc.set_value(cur_drad)
+        drad_val = Gtk.Label(label=f"{cur_drad}px")
+        drad_val.add_css_class("is-value-pill")
+        drad_sc.connect("value-changed", lambda sc: (
+            self.custom_state.__setitem__("dock_radius", int(round(sc.get_value()))),
+            drad_val.set_text(f"{int(round(sc.get_value()))}px"),
+        ))
+        drad_row.append(drad_lbl)
+        drad_row.append(drad_sc)
+        drad_row.append(drad_val)
+        dock_card.append(drad_row)
+
+        sw_mag = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(st.get("dock_magnification", True)))
+        sw_mag.connect("state-set", lambda _s, v: (self.custom_state.__setitem__("dock_magnification", v), False)[1])
+        dock_card.append(self._row_line("Hover Magnification", "macOS-style parabolic icon scale on hover", sw_mag))
+
+        sw_bnc = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(st.get("dock_bounce", True)))
+        sw_bnc.connect("state-set", lambda _s, v: (self.custom_state.__setitem__("dock_bounce", v), False)[1])
+        dock_card.append(self._row_line("Launch Bounce", "Spring bounce animation when opening apps", sw_bnc))
+
+        sw_div = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(st.get("dock_show_separator", True)))
+        sw_div.connect("state-set", lambda _s, v: (self.custom_state.__setitem__("dock_show_separator", v), False)[1])
+        dock_card.append(self._row_line("Pinned / Open Divider", "Smart separator shown when unpinned apps are running", sw_div))
+        page.append(dock_card)
+
+        # Top Bar & Panel Colorizer card
+        bar_card = self._card()
+        bl = Gtk.Label(label="TOP BAR & CONTROL CENTER", xalign=0)
+        bl.add_css_class("is-section")
+        bar_card.append(bl)
+
+        sw_tflt = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(st.get("top_floating", True)))
+        sw_tflt.connect("state-set", lambda _s, v: (self.custom_state.__setitem__("top_floating", v), False)[1])
+        bar_card.append(self._row_line("Floating Top Bar", "Float top islands cleanly with outer margins", sw_tflt))
+
+        sw_rim = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(st.get("rim_border", True)))
+        sw_rim.connect("state-set", lambda _s, v: (self.custom_state.__setitem__("rim_border", v), False)[1])
+        bar_card.append(self._row_line("1px Rim Border", "Subtle specular border replacing GPU blur", sw_rim))
+
+        ht_row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        ht_lbl = Gtk.Label(label="Bar Height", xalign=0)
+        ht_lbl.add_css_class("heading")
+        ht_lbl.set_size_request(140, -1)
+        ht_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 28, 48, 2)
+        ht_sc.set_draw_value(False)
+        ht_sc.set_hexpand(True)
+        cur_ht = int(st.get("top_height", 36) or 36)
+        ht_sc.set_value(cur_ht)
+        ht_val = Gtk.Label(label=f"{cur_ht}px")
+        ht_val.add_css_class("is-value-pill")
+        ht_sc.connect("value-changed", lambda sc: (
+            self.custom_state.__setitem__("top_height", int(round(sc.get_value()))),
+            ht_val.set_text(f"{int(round(sc.get_value()))}px"),
+        ))
+        ht_row.append(ht_lbl)
+        ht_row.append(ht_sc)
+        ht_row.append(ht_val)
+        bar_card.append(ht_row)
+
+        prog = Gtk.ProgressBar()
+        prog.add_css_class("is-inline-progress")
+        prog.set_visible(False)
+
+        act_row = Gtk.Box(spacing=10)
+        cc_btn = Gtk.Button(label="Edit Control Center Tiles")
+        cc_btn.add_css_class("is-tonal-btn")
+        cc_btn.connect("clicked", lambda _b: self._open_controlcenter_edit_tiles())
+        apply_btn = Gtk.Button(label="Apply Dock & Top Bar")
+        apply_btn.add_css_class("is-pill-btn")
+        apply_btn.connect("clicked", lambda _b: self._apply_dock_topbar_async(apply_btn, prog))
+        act_row.append(cc_btn)
+        act_row.append(apply_btn)
+        bar_card.append(act_row)
+        bar_card.append(prog)
+        page.append(bar_card)
+
+        # Desktop Widgets Gallery card
+        w_card = self._card()
+        wl = Gtk.Label(label="DESKTOP WIDGETS GALLERY", xalign=0)
+        wl.add_css_class("is-section")
+        w_card.append(wl)
+
+        self.edit_widgets_sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+        if self._iron_mod:
+            try:
+                self.edit_widgets_sw.set_active(self._iron_mod.IronConfigEngine.get_edit_mode())
+            except Exception:
+                pass
+        self.edit_widgets_sw.connect("state-set", self._on_toggle_widget_edit_mode)
+        w_card.append(self._row_line("Unlock / Move Widgets", "Toggle Plasma edit mode to drag widgets on your desktop", self.edit_widgets_sw))
+
+        gallery_items = list(getattr(self._iron_mod, "GALLERY_WIDGETS", [])) if self._iron_mod else []
+        if gallery_items:
+            gflow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=8, row_spacing=8, max_children_per_line=2)
+            for item in gallery_items:
+                wt = item["type"]
+                title = item["title"].replace("&amp;", "&")
+                b = Gtk.Button(label=f"+ {title}")
+                b.add_css_class("is-chip")
+                b.connect("clicked", lambda _b, meta=item: self._toggle_gallery_widget(meta))
+                self.gallery_btns[wt] = b
+                gflow.append(b)
+            w_card.append(gflow)
+            self._refresh_gallery_buttons()
+
+        kwin_note = self._row_line(
+            "KWin Transform-Only Animations",
+            "Pure x/y/scale/opacity transitions with zero GLSL shaders",
+            Gtk.Label(label="Zero Blur", css_classes=["is-ok-pill"]),
+        )
+        w_card.append(kwin_note)
+        page.append(w_card)
+        return page
+
+    def _refresh_blur_banner(self) -> None:
+        if not self.blur_banner or not self._iron_mod:
+            return
+        try:
+            bad = bool(self._iron_mod.is_kwin_blur_loaded()) or bool(self._iron_mod.is_kwin_translucency_enabled())
+            self.blur_banner.set_visible(bad)
+        except Exception:
+            self.blur_banner.set_visible(False)
+
+    def _on_disable_blur(self, _b: Gtk.Button) -> None:
+        if not self._iron_mod:
+            return
+        try:
+            self._iron_mod.IronConfigEngine.disable_kwin_compositor_effects()
+            self._refresh_blur_banner()
+            self._toast("Disabled KWin blur & translucency")
+        except Exception as exc:
+            self._toast(f"Error: {exc}")
+
+    def _on_toggle_widget_edit_mode(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if not self._syncing and self._iron_mod:
+            try:
+                self._iron_mod.IronConfigEngine.set_edit_mode(state)
+                self._toast("Desktop edit mode ON" if state else "Desktop edit mode OFF")
+            except Exception as exc:
+                self._toast(f"Edit mode error: {exc}")
+        return False
+
+    def _refresh_gallery_buttons(self) -> None:
+        if not self._iron_mod or not self.gallery_btns:
+            return
+        try:
+            active = set(self._iron_mod.IronConfigEngine.read_desktop_widget_types())
+        except Exception:
+            active = set()
+        gallery_items = {g["type"]: g for g in getattr(self._iron_mod, "GALLERY_WIDGETS", [])}
+        for wt, btn in self.gallery_btns.items():
+            title = gallery_items.get(wt, {}).get("title", wt).replace("&amp;", "&")
+            btn.remove_css_class("is-chip-active")
+            btn.remove_css_class("is-chip")
+            if wt in active:
+                btn.set_label(f"✓ {title}")
+                btn.add_css_class("is-chip-active")
+            else:
+                btn.set_label(f"+ {title}")
+                btn.add_css_class("is-chip")
+
+    def _toggle_gallery_widget(self, meta: dict[str, Any]) -> None:
+        if not self._iron_mod:
+            return
+        wt = meta["type"]
+        try:
+            active = set(self._iron_mod.IronConfigEngine.read_desktop_widget_types())
+            if wt in active:
+                self._iron_mod.IronConfigEngine.remove_gallery_widget(wt)
+                self._toast(f"Removed {meta['title'].replace('&amp;', '&')}")
+            else:
+                self._iron_mod.IronConfigEngine.add_gallery_widget(
+                    wt, meta["x"], meta["y"], meta["w"], meta["h"],
+                    self._iron_mod.IronConfigEngine.read_state(),
+                    meta.get("default_surface", "glossy"),
+                )
+                self._toast(f"Added {meta['title'].replace('&amp;', '&')}")
+            self._refresh_gallery_buttons()
+        except Exception as exc:
+            self._toast(f"Widget error: {exc}")
+
+    def _apply_dock_topbar_async(self, btn: Gtk.Button, prog: Gtk.ProgressBar) -> None:
+        if not self._iron_mod:
+            self._toast("Iron Studio backend unavailable")
+            return
+        btn.set_sensitive(False)
+        btn.set_label("Applying…")
+        prog.set_visible(True)
+        prog.pulse()
+        st = copy.deepcopy(self.custom_state)
+
+        def worker() -> None:
+            err = ""
+            try:
+                self._iron_mod.IronConfigEngine.apply_state(st, manage_widgets=False)
+            except Exception as exc:
+                err = str(exc)
+            GLib.idle_add(self._after_dock_apply, btn, prog, err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _after_dock_apply(self, btn: Gtk.Button, prog: Gtk.ProgressBar, err: str) -> bool:
+        prog.set_visible(False)
+        btn.set_sensitive(True)
+        btn.set_label("Apply Dock & Top Bar")
+        if err:
+            self._toast(f"Apply failed: {err[:80]}")
+        else:
+            if self._iron_mod:
+                self.custom_state = self._iron_mod.IronConfigEngine.read_state()
+            self._toast("Dock & Top Bar applied")
+        return False
+
+    # ===== PAGE 6: DYNAMIC ISLAND & AI (merged dynamic-island-settings) =====
+    def _build_dynamic_island_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.append(self._page_header("Dynamic Island & AI", "Shape, visibility, 12 blur-free themes, Quick Notes & auto-detected AI tools"))
+
+        # Layout & Greetings card
+        c_lay = self._card()
+        hl = Gtk.Label(label="SHAPE, VISIBILITY & LANGUAGE", xalign=0)
+        hl.add_css_class("is-section")
+        c_lay.append(hl)
+
+        vis_keys = [o[0] for o in self.di_vis_opts]
+        self.di_vis_row = Adw.ComboRow(title="Visibility Mode")
+        self.di_vis_row.set_model(Gtk.StringList.new([o[1] for o in self.di_vis_opts]))
+        cv = str(self.di_cfg.get("islandVisibilityMode") or "smart")
+        self.di_vis_row.set_selected(vis_keys.index(cv) if cv in vis_keys else 1)
+        self.di_vis_row.set_subtitle(self.di_vis_opts[self.di_vis_row.get_selected()][2])
+        self.di_vis_row.connect("notify::selected", self._on_di_vis_changed)
+        c_lay.append(self._combo_wrap(self.di_vis_row))
+
+        shp_keys = [o[0] for o in self.di_shape_opts]
+        self.di_shape_row = Adw.ComboRow(title="Shape")
+        self.di_shape_row.set_model(Gtk.StringList.new([o[1] for o in self.di_shape_opts]))
+        cs = str(self.di_cfg.get("islandShape") or "pill")
+        self.di_shape_row.set_selected(shp_keys.index(cs) if cs in shp_keys else 0)
+        self.di_shape_row.set_subtitle(self.di_shape_opts[self.di_shape_row.get_selected()][2])
+        self.di_shape_row.connect("notify::selected", self._on_di_shape_changed)
+        c_lay.append(self._combo_wrap(self.di_shape_row))
+
+        lang_keys = [o[0] for o in LANG_OPTIONS]
+        self.di_lang_row = Adw.ComboRow(title="Language")
+        self.di_lang_row.set_model(Gtk.StringList.new([o[1] for o in LANG_OPTIONS]))
+        cl = str(self.di_cfg.get("language") or "auto")
+        self.di_lang_row.set_selected(lang_keys.index(cl) if cl in lang_keys else 0)
+        self.di_lang_row.connect("notify::selected", self._on_di_lang_changed)
+        c_lay.append(self._combo_wrap(self.di_lang_row))
+
+        self.di_greet_sw = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(self.di_cfg.get("greetingEnabled", True)))
+        self.di_greet_sw.connect("state-set", lambda _s, v: (self._write_di_cfg({"greetingEnabled": v}), self._toast("Smart Greetings updated"), False)[2])
+        c_lay.append(self._row_line("Smart Greetings", "Time-of-day greeting on startup / first expand of the day", self.di_greet_sw))
+
+        full_btn = Gtk.Button(label="Open Full Plasma Dialog…", halign=Gtk.Align.START)
+        full_btn.add_css_class("is-tonal-btn")
+        full_btn.connect("clicked", lambda _b: self._open_di_plasma_dialog())
+        c_lay.append(full_btn)
+        page.append(c_lay)
+
+        # 12 Blur-free Themes card
+        c_thm = self._card()
+        tl = Gtk.Label(label="12 BLUR-FREE THEME PRESETS", xalign=0)
+        tl.add_css_class("is-section")
+        c_thm.append(tl)
+        grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
+        cur_theme = str(self.di_cfg.get("themePreset") or "pure_black")
+        for i, (tid, tname, _bhex, _ahex) in enumerate(self.di_theme_opts):
+            b = Gtk.Button()
+            b.add_css_class("is-di-card-active" if tid == cur_theme else "is-di-card")
+            rw = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+            sw = Gtk.Box()
+            sw.add_css_class(f"di-sw-{tid}")
+            rw.append(sw)
+            rw.append(Gtk.Label(label=tname, xalign=0, hexpand=True))
+            b.set_child(rw)
+            b.connect("clicked", lambda _b, _id=tid, _nm=tname: self._select_di_theme(_id, _nm))
+            self.di_theme_btns[tid] = b
+            grid.attach(b, i % 3, i // 3, 1, 1)
+        c_thm.append(grid)
+        page.append(c_thm)
+
+        # Inline Quick Notes editor card
+        c_note = self._card()
+        nl = Gtk.Label(label="QUICK NOTES (SYNCED WITH ISLAND)", xalign=0)
+        nl.add_css_class("is-section")
+        c_note.append(nl)
+        note_frame = Gtk.Box()
+        note_frame.add_css_class("is-note-frame")
+        tv = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, hexpand=True)
+        tv.set_size_request(-1, 96)
+        tv.add_css_class("is-note-view")
+        self.di_note_buf = tv.get_buffer()
+        if QUICK_NOTE_FILE.is_file():
+            try:
+                self.di_note_buf.set_text(QUICK_NOTE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        note_frame.append(tv)
+        c_note.append(note_frame)
+        nrow = Gtk.Box(spacing=10)
+        nsave = Gtk.Button(label="Save Note")
+        nsave.add_css_class("is-pill-btn")
+        nsave.connect("clicked", self._save_quick_note)
+        nclr = Gtk.Button(label="Clear")
+        nclr.add_css_class("is-tonal-btn")
+        nclr.connect("clicked", self._clear_quick_note)
+        npath = Gtk.Label(label=str(QUICK_NOTE_FILE), xalign=0, hexpand=True, ellipsize=3)
+        npath.add_css_class("is-muted")
+        nrow.append(nsave)
+        nrow.append(nclr)
+        nrow.append(npath)
+        c_note.append(nrow)
+        page.append(c_note)
+
+        # AI Assistant card (di-ai-bridge)
+        c_ai = self._card()
+        al = Gtk.Label(label="AI ASSISTANT (AUTO-DETECTED)", xalign=0)
+        al.add_css_class("is-section")
+        c_ai.append(al)
+        self.di_ai_auto_sw = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(self.di_cfg.get("aiAutoDetect", True)))
+        self.di_ai_auto_sw.connect("state-set", lambda _s, v: (self._write_di_cfg({"aiAutoDetect": v}), self._toast("AI auto-detect updated"), False)[2])
+        c_ai.append(self._row_line("Auto-Detect AI Tools", "Hide uninstalled tools automatically (via di-ai-bridge)", self.di_ai_auto_sw))
+
+        self.di_ai_badge_sw = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(self.di_cfg.get("aiCompactBadge", True)))
+        self.di_ai_badge_sw.connect("state-set", lambda _s, v: (self._write_di_cfg({"aiCompactBadge": v}), self._toast("Compact AI badge updated"), False)[2])
+        c_ai.append(self._row_line("Compact Pill Badge", "Show active AI status badge on the closed pill", self.di_ai_badge_sw))
+
+        self.di_ai_pref_row = Adw.ComboRow(title="Preferred Tool")
+        self.di_ai_pref_row.connect("notify::selected", self._on_di_ai_pref_changed)
+        c_ai.append(self._combo_wrap(self.di_ai_pref_row))
+
+        self.di_ai_status_lbl = Gtk.Label(label="Scanning installed AI tools…", xalign=0, wrap=True)
+        self.di_ai_status_lbl.add_css_class("is-muted")
+        ref_ai = Gtk.Button(label="Refresh")
+        ref_ai.add_css_class("is-tonal-btn")
+        ref_ai.connect("clicked", lambda _b: (self._refresh_ai_tools(True), self._toast("AI tool list refreshed")))
+        srow = Gtk.Box(spacing=10, valign=Gtk.Align.CENTER)
+        srow.append(self.di_ai_status_lbl)
+        self.di_ai_status_lbl.set_hexpand(True)
+        srow.append(ref_ai)
+        c_ai.append(srow)
+        page.append(c_ai)
+        return page
+
+    def _on_di_vis_changed(self, row: Adw.ComboRow, _p: Any) -> None:
+        if self._syncing:
+            return
+        idx = row.get_selected()
+        if 0 <= idx < len(self.di_vis_opts):
+            key, lbl, desc = self.di_vis_opts[idx]
+            row.set_subtitle(desc)
+            self._write_di_cfg({"islandVisibilityMode": key})
+            self._toast(f"Island visibility: {lbl}")
+
+    def _on_di_shape_changed(self, row: Adw.ComboRow, _p: Any) -> None:
+        if self._syncing:
+            return
+        idx = row.get_selected()
+        if 0 <= idx < len(self.di_shape_opts):
+            key, lbl, desc = self.di_shape_opts[idx]
+            row.set_subtitle(desc)
+            self._write_di_cfg({"islandShape": key})
+            self._toast(f"Island shape: {lbl}")
+
+    def _on_di_lang_changed(self, row: Adw.ComboRow, _p: Any) -> None:
+        if self._syncing:
+            return
+        idx = row.get_selected()
+        if 0 <= idx < len(LANG_OPTIONS):
+            key, lbl = LANG_OPTIONS[idx]
+            self._write_di_cfg({"language": key})
+            self._toast(f"Island language: {lbl}")
+
+    def _select_di_theme(self, tid: str, tname: str) -> None:
+        self._write_di_cfg({"themePreset": tid})
+        for k, b in self.di_theme_btns.items():
+            b.remove_css_class("is-di-card-active")
+            b.remove_css_class("is-di-card")
+            b.add_css_class("is-di-card-active" if k == tid else "is-di-card")
+        self._toast(f"Island theme: {tname}")
+
+    def _save_quick_note(self, _b: Gtk.Button) -> None:
+        if not self.di_note_buf:
+            return
+        start, end = self.di_note_buf.get_bounds()
+        txt = self.di_note_buf.get_text(start, end, True)
+        try:
+            QUICK_NOTE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            QUICK_NOTE_FILE.write_text(txt, encoding="utf-8")
+            self._toast("Quick Note saved")
+        except Exception as exc:
+            self._toast(f"Note save error: {exc}")
+
+    def _clear_quick_note(self, _b: Gtk.Button) -> None:
+        if self.di_note_buf:
+            self.di_note_buf.set_text("")
+        self._save_quick_note(_b)
+
+    def _refresh_ai_tools(self, force: bool = False) -> None:
+        if not self.di_ai_pref_row or not self.di_ai_status_lbl:
+            return
+        payload: dict[str, Any] = {"detected": []}
+        if AI_BRIDGE_BIN.is_file():
+            cmd = [str(AI_BRIDGE_BIN)] + (["--refresh"] if force else [])
+            rc, out = run_cmd(cmd, timeout=5.0)
+            if rc == 0 and out:
+                try:
+                    payload = json.loads(out)
+                except Exception:
+                    pass
+        tools = payload.get("detected") or []
+        self.di_ai_keys = ["auto"] + [t["id"] for t in tools]
+        labels = ["Auto (Antigravity first)"] + [t["name"] for t in tools]
+        self._syncing = True
+        self.di_ai_pref_row.set_model(Gtk.StringList.new(labels))
+        cur_pref = str(self.di_cfg.get("aiPreferredTool") or "auto")
+        self.di_ai_pref_row.set_selected(self.di_ai_keys.index(cur_pref) if cur_pref in self.di_ai_keys else 0)
+        self._syncing = False
+        if tools:
+            self.di_ai_status_lbl.set_text(" | ".join(f"{t['name']}: {t.get('usage', t.get('status', 'ready'))}" for t in tools))
+        else:
+            self.di_ai_status_lbl.set_text("No supported AI tools detected")
+
+    def _on_di_ai_pref_changed(self, row: Adw.ComboRow, _p: Any) -> None:
+        if self._syncing:
+            return
+        idx = row.get_selected()
+        if 0 <= idx < len(self.di_ai_keys):
+            key = self.di_ai_keys[idx]
+            self.di_cfg["aiPreferredTool"] = key
+            self._write_di_cfg({"aiPreferredTool": key})
+            self._toast(f"Preferred AI: {key}")
+
+    # ===== PAGE 7: LOCK SCREEN & LOGIN (full Iron Studio Lock Screen merged) =====
+    def _build_lockscreen_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.append(self._page_header("Lock Screen & Login", "Live preview, all 7 Iron Lock presets, typography, scrim & SDDM login sync"))
+
+        # Live Cairo preview card
+        prev_card = self._card()
+        self.lock_preview_da = Gtk.DrawingArea()
+        self.lock_preview_da.set_content_width(520)
+        self.lock_preview_da.set_content_height(260)
+        self.lock_preview_da.set_hexpand(True)
+        self.lock_preview_da.set_draw_func(self._draw_lock_preview)
+        prev_card.append(self.lock_preview_da)
+
+        self.lock_lbl = Gtk.Label(label="Active Preset: …", xalign=0)
+        self.lock_lbl.add_css_class("heading")
+        self.wp_lbl = Gtk.Label(label="", xalign=0, ellipsize=3)
+        self.wp_lbl.add_css_class("is-muted")
+        wp_btn = Gtk.Button(label="Change Wallpaper…")
+        wp_btn.add_css_class("is-tonal-btn")
+        wp_btn.connect("clicked", self._on_pick_lock_wallpaper)
+        meta_row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        mb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        mb.append(self.lock_lbl)
+        mb.append(self.wp_lbl)
+        meta_row.append(mb)
+        meta_row.append(wp_btn)
+        prev_card.append(meta_row)
+        page.append(prev_card)
+
+        # Controls card
+        c = self._card()
+        pl = Gtk.Label(label="CLOCK PRESET (7 STYLES)", xalign=0)
+        pl.add_css_class("is-section")
+        c.append(pl)
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=8, row_spacing=8, max_children_per_line=4)
+        for pk, plabel in LOCK_PRESET_LABELS:
+            b = Gtk.Button(label=plabel)
+            b.add_css_class("is-chip")
+            b.connect("clicked", lambda _b, key=pk: self._pick_lock_preset(key))
+            flow.append(b)
+            self.lock_chips[pk] = b
+        c.append(flow)
+
+        # Font family + weight
+        self.lock_fonts = self._iron_mod.LockScreenManager.list_fonts() if self._iron_mod else ["Inter", "Adwaita Sans", "Noto Sans"]
+        if not self.lock_fonts:
+            self.lock_fonts = ["Inter", "Adwaita Sans", "Noto Sans"]
+        self.lock_font_row = Adw.ComboRow(title="Clock Font Family")
+        self.lock_font_row.set_model(Gtk.StringList.new(self.lock_fonts))
+        self.lock_font_row.connect("notify::selected", self._on_lock_font_changed)
+        c.append(self._combo_wrap(self.lock_font_row))
+
+        self.lock_weight_row = Adw.ComboRow(title="Clock Font Weight")
+        self.lock_weight_row.set_model(Gtk.StringList.new(CLOCK_WEIGHTS))
+        self.lock_weight_row.connect("notify::selected", self._on_lock_weight_changed)
+        c.append(self._combo_wrap(self.lock_weight_row))
+
+        # Clock scale 70..140%
+        sc_row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        sc_lbl = Gtk.Label(label="Clock Scale", xalign=0)
+        sc_lbl.add_css_class("heading")
+        sc_lbl.set_size_request(140, -1)
+        self.lock_scale_adj = Gtk.Adjustment(value=100, lower=70, upper=140, step_increment=5, page_increment=10)
+        sc_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.lock_scale_adj, draw_value=False, hexpand=True)
+        self.lock_scale_lbl = Gtk.Label(label="100%")
+        self.lock_scale_lbl.add_css_class("is-value-pill")
+        self.lock_scale_adj.connect("value-changed", self._on_lock_scale_changed)
+        sc_row.append(sc_lbl)
+        sc_row.append(sc_scale)
+        sc_row.append(self.lock_scale_lbl)
+        c.append(sc_row)
+
+        # Scrim opacity 0..85%
+        sr_row = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        sr_lbl = Gtk.Label(label="Scrim Opacity", xalign=0)
+        sr_lbl.add_css_class("heading")
+        sr_lbl.set_size_request(140, -1)
+        self.lock_scrim_adj = Gtk.Adjustment(value=38, lower=0, upper=85, step_increment=5, page_increment=10)
+        sr_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.lock_scrim_adj, draw_value=False, hexpand=True)
+        self.lock_scrim_lbl = Gtk.Label(label="38%")
+        self.lock_scrim_lbl.add_css_class("is-value-pill")
+        self.lock_scrim_adj.connect("value-changed", self._on_lock_scrim_changed)
+        sr_row.append(sr_lbl)
+        sr_row.append(sr_scale)
+        sr_row.append(self.lock_scrim_lbl)
+        c.append(sr_row)
+
+        self.lock_greet_sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.lock_greet_sw.connect("state-set", lambda _s, v: (self.lock_cfg.__setitem__("greetingEnabled", v), self._redraw_lock(), False)[2])
+        c.append(self._row_line("Smart Greeting", "Show time-of-day greeting on lock screen", self.lock_greet_sw))
+
+        prog = Gtk.ProgressBar()
+        prog.add_css_class("is-inline-progress")
+        prog.set_visible(False)
+
+        act_row = Gtk.Box(spacing=10)
+        apply_b = Gtk.Button(label="Apply Lock Screen")
+        apply_b.add_css_class("is-pill-btn")
+        apply_b.connect("clicked", lambda _b: self._apply_lock_cfg())
+        prev_b = Gtk.Button(label="Test Preview")
+        prev_b.add_css_class("is-tonal-btn")
+        prev_b.connect("clicked", lambda _b: spawn_detached(["/usr/lib/kscreenlocker_greet", "--testing"]))
+        sddm_b = Gtk.Button(label="Sync to SDDM")
+        sddm_b.add_css_class("is-tonal-btn")
+        sddm_b.connect("clicked", lambda _b: self._sync_sddm_async(sddm_b, prog))
+        rst_b = HoldConfirmButton("Hold: Reset Stock", self._reset_stock_lockscreen, width=148, height=34)
+        act_row.append(apply_b)
+        act_row.append(prev_b)
+        act_row.append(sddm_b)
+        act_row.append(rst_b)
+        c.append(act_row)
+        c.append(prog)
+        page.append(c)
+        return page
+
+    def _draw_lock_preview(self, area: Any, ctx: Any, w: int, h: int) -> None:
+        if self._iron_mod and hasattr(self._iron_mod, "draw_lockscreen_preview"):
+            try:
+                self._iron_mod.draw_lockscreen_preview(area, ctx, w, h, self.lock_cfg, self.lock_wp_surface)
+                return
+            except Exception:
+                pass
+        draw_rrect(ctx, 0, 0, w, h, 14)
+        ctx.set_source_rgb(*hex_rgb_f(self.pal["bg"]))
+        ctx.fill()
+
+    def _redraw_lock(self) -> None:
+        if self.lock_preview_da:
+            self.lock_preview_da.queue_draw()
+
+    def _pick_lock_preset(self, preset_key: str) -> None:
+        self.lock_cfg["preset"] = preset_key
+        for k, b in self.lock_chips.items():
+            b.remove_css_class("is-chip-active")
+            b.remove_css_class("is-chip")
+            b.add_css_class("is-chip-active" if k == preset_key else "is-chip")
+        if self.lock_lbl:
+            self.lock_lbl.set_text(f"Selected Preset: {preset_key}")
+        self._redraw_lock()
+
+    def _on_lock_font_changed(self, row: Adw.ComboRow, _p: Any) -> None:
+        if self._syncing:
+            return
+        idx = row.get_selected()
+        if 0 <= idx < len(self.lock_fonts):
+            self.lock_cfg["fontFamily"] = self.lock_fonts[idx]
+            self._redraw_lock()
+
+    def _on_lock_weight_changed(self, row: Adw.ComboRow, _p: Any) -> None:
+        if self._syncing:
+            return
+        idx = row.get_selected()
+        if 0 <= idx < len(CLOCK_WEIGHTS):
+            self.lock_cfg["clockWeight"] = CLOCK_WEIGHTS[idx]
+            self._redraw_lock()
+
+    def _on_lock_scale_changed(self, adj: Gtk.Adjustment) -> None:
+        v = int(round(adj.get_value()))
+        self.lock_cfg["clockScale"] = v
+        if self.lock_scale_lbl:
+            self.lock_scale_lbl.set_text(f"{v}%")
+        if not self._syncing:
+            self._redraw_lock()
+
+    def _on_lock_scrim_changed(self, adj: Gtk.Adjustment) -> None:
+        v = int(round(adj.get_value()))
+        self.lock_cfg["scrimOpacity"] = v
+        if self.lock_scrim_lbl:
+            self.lock_scrim_lbl.set_text(f"{v}%")
+        if not self._syncing:
+            self._redraw_lock()
+
+    def _apply_lock_cfg(self) -> None:
+        if not self._iron_mod:
+            return
+        try:
+            self.lock_cfg["accentColor"] = self.pal["accent"]
+            self._iron_mod.LockScreenManager.apply_config(self.lock_cfg, wallpaper_path=self.lock_wp_path or None)
+            self._toast("Lock Screen applied")
+        except Exception as exc:
+            self._toast(f"Lock Screen error: {exc}")
+
+    def _reset_stock_lockscreen(self) -> None:
+        if not self._iron_mod:
+            return
+        try:
+            self._iron_mod.LockScreenManager.reset_to_stock()
+            self._toast("Reverted to stock Plasma lock screen")
+        except Exception as exc:
+            self._toast(f"Reset error: {exc}")
+
+    def _sync_sddm_async(self, btn: Gtk.Button, prog: Gtk.ProgressBar) -> None:
+        btn.set_sensitive(False)
+        btn.set_label("Syncing SDDM…")
+        prog.set_visible(True)
+        prog.pulse()
+
+        def worker() -> None:
+            try:
+                r = subprocess.run([str(SYNC_SDDM_BIN)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+                ok = (r.returncode == 0)
+                msg = "Synced to SDDM" if ok else (r.stderr.strip() or "SDDM sync cancelled")
+            except Exception as exc:
+                msg = str(exc)
+            GLib.idle_add(self._after_sddm, btn, prog, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _after_sddm(self, btn: Gtk.Button, prog: Gtk.ProgressBar, msg: str) -> bool:
+        prog.set_visible(False)
+        btn.set_sensitive(True)
+        btn.set_label("Sync to SDDM")
+        self._toast(msg[:80])
+        return False
+
+    # ===== PAGE 8: NOTIFICATIONS & MODES =====
+    def _build_notifications_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.append(self._page_header("Notifications & Modes", "Do Not Disturb, layout modes, and quick jump to Dynamic Island"))
+
+        c = self._card()
+        self.dnd_sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.dnd_sw.connect("state-set", self._on_dnd_toggle)
+        c.append(self._row_line("Do Not Disturb", "Silence desktop notification popups", self.dnd_sw))
+
+        mrow = Gtk.Box(spacing=8)
+        for mk, mlbl in (("standard", "Standard"), ("zen", "Zen (DND)"), ("creator", "Creator")):
+            b = Gtk.Button(label=mlbl)
+            b.add_css_class("is-chip")
+            b.connect("clicked", lambda _b, key=mk: self._apply_mode(key))
+            mrow.append(b)
+            self.mode_chips[mk] = b
+        c.append(self._row_line("Desktop Mode", "Switch layout profile & focus state", mrow))
+
+        di_btn = Gtk.Button(label="Configure Dynamic Island & AI →", halign=Gtk.Align.START)
+        di_btn.add_css_class("is-pill-btn")
+        di_btn.connect("clicked", lambda _b: self._select_page("dynamic-island"))
+        c.append(di_btn)
+        page.append(c)
+        return page
+
+    def _apply_mode(self, mode_key: str) -> None:
+        try:
+            if self._iron_mod:
+                self._iron_mod.ModeManager.apply_mode(mode_key)
+                self._reload_palette_css()
+                self._populate_profile_grid()
+                self._refresh_modes()
+                self._toast(f"Mode: {mode_key.title()}")
+        except Exception as exc:
+            self._toast(f"Mode error: {exc}")
+
+    # ===== PAGE 9: APPS & SYSTEM =====
+    def _build_system_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.append(self._page_header("Apps & System", "Storage, memory, nouveau safety status, Iron apps & classic KDE System Settings"))
+
+        du = shutil.disk_usage("/")
+        used_g = du.used / (1024 ** 3)
+        tot_g = du.total / (1024 ** 3)
+        mem_line = "Unavailable"
+        try:
+            kv: dict[str, int] = {}
+            for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                parts = ln.split()
+                if len(parts) >= 2:
+                    kv[parts[0].rstrip(":")] = int(parts[1])
+            tot_m = kv.get("MemTotal", 0) / (1024 ** 2)
+            avail_m = kv.get("MemAvailable", 0) / (1024 ** 2)
+            mem_line = f"{tot_m - avail_m:.1f} GiB used of {tot_m:.1f} GiB"
+        except Exception:
+            pass
+
+        c = self._card()
+        c.append(self._row_line("Storage (/)", f"{used_g:.1f} GiB used of {tot_g:.1f} GiB", Gtk.Label(label=f"{round(100*du.used/max(1,du.total))}%", css_classes=["is-value-pill"])))
+        c.append(self._row_line("Memory", mem_line, Gtk.Label(label="RAM", css_classes=["is-value-pill"])))
+        page.append(c)
+
+        # Status pills card
+        c2 = self._card()
+        if self._iron_mod:
+            styles = self._iron_mod.SystemThemeSync.detect_qt_styles()
+            icons = self._iron_mod.SystemThemeSync.detect_icon_themes()
+            st_str = ", ".join(k for k, v in styles.items() if v) or "Breeze"
+            has_tela = any("tela-circle" in i.lower() for i in icons)
+            ic_str = "Tela-circle installed" if has_tela else "Fallback: breeze-dark"
+        else:
+            st_str, ic_str = "Breeze", "breeze-dark"
+
+        baloo_rc, baloo_out = run_cmd(["balooctl6", "status"])
+        baloo_off = (baloo_rc != 0) or ("disabled" in baloo_out.lower()) or ("not running" in baloo_out.lower())
+        blur_off = True
+        if self._iron_mod:
+            blur_off = (not self._iron_mod.is_kwin_blur_loaded()) and (not self._iron_mod.is_kwin_translucency_enabled())
+
+        c2.append(self._row_line("CachyOS · KDE Plasma 6.8.4", "Wayland · Quadro K2100M (nouveau)", Gtk.Label(label="nouveau · Blur OFF" if blur_off else "Blur ON", css_classes=["is-ok-pill" if blur_off else "is-warn-pill"])))
+        c2.append(self._row_line("Qt6 Widget Styles", st_str, Gtk.Label(label="QSG basic", css_classes=["is-value-pill"])))
+        c2.append(self._row_line("Icon Pack", ic_str, Gtk.Label(label="Baloo OFF" if baloo_off else "Baloo ON", css_classes=["is-ok-pill" if baloo_off else "is-warn-pill"])))
+        page.append(c2)
+
+        # Quick App Launchers card
+        c3 = self._card()
+        ap_lbl = Gtk.Label(label="IRON SUITE & SYSTEM APPS", xalign=0)
+        ap_lbl.add_css_class("is-section")
+        c3.append(ap_lbl)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
+        apps = [
+            ("Iron Files", "M3 Expressive file manager", [str(IRON_FILES_BIN)]),
+            ("Iron Weather", "Open-Meteo weather app", [str(IRON_WEATHER_BIN)]),
+            ("Ecosystem Gallery", "Synced gallery & photos", [str(ECO_GALLERY_BIN)]),
+            ("Dolphin", "Native KDE file manager", ["dolphin"]),
+        ]
+        for i, (nm, desc, cmd) in enumerate(apps):
+            b = Gtk.Button()
+            b.add_css_class("is-search-row")
+            bx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            t = Gtk.Label(label=nm, xalign=0)
+            t.add_css_class("heading")
+            d = Gtk.Label(label=desc, xalign=0)
+            d.add_css_class("is-muted")
+            bx.append(t)
+            bx.append(d)
+            b.set_child(bx)
+            b.connect("clicked", lambda _b, c_args=cmd: spawn_detached(c_args))
+            grid.attach(b, i % 2, i // 2, 1, 1)
+        c3.append(grid)
+
+        row = Gtk.Box(spacing=10)
+        upd_b = Gtk.Button(label="Check Updates")
+        upd_b.add_css_class("is-tonal-btn")
+        upd_b.connect("clicked", lambda _b: spawn_detached(["sh", "-c", "command -v cachy-update >/dev/null 2>&1 && cachy-update || alacritty -e sudo pacman -Syu"]))
+        kde_b = Gtk.Button(label="Classic KDE Settings")
+        kde_b.add_css_class("is-pill-btn")
+        kde_b.connect("clicked", lambda _b: spawn_detached(["systemsettings"]))
+        row.append(upd_b)
+        row.append(kde_b)
+        c3.append(row)
+        page.append(c3)
+        return page
+
+    # ===== LIVE STATE REFRESH =====
+    def _refresh_live_state(self) -> None:
+        self._refresh_network()
+        self._refresh_bt()
+        self._refresh_display()
+        self._refresh_lockscreen()
+        self._refresh_modes()
+        self._refresh_blur_banner()
+        self._refresh_ai_tools(False)
+
+    def _refresh_network(self) -> None:
+        rc, radio = run_cmd(["nmcli", "radio", "wifi"])
+        enabled = (rc == 0 and radio.lower() == "enabled")
+        if self.wifi_sw:
+            self._syncing = True
+            self.wifi_sw.set_active(enabled)
+            self._syncing = False
+        if not self.wifi_status_lbl:
+            return
+        if not enabled:
+            self.wifi_status_lbl.set_text("Wi-Fi radio is turned off")
+            return
+        _r, out = run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi", "list"])
+        ssid, sig = "", ""
+        for ln in out.splitlines():
+            if ln.startswith("yes:"):
+                parts = ln.split(":")
+                if len(parts) >= 3:
+                    ssid, sig = parts[1], parts[2]
+                break
+        self.wifi_status_lbl.set_text(f"Connected to {ssid} ({sig}% signal)" if ssid else "Disconnected")
+
+    def _refresh_bt(self) -> None:
+        _r, out = run_cmd(["bluetoothctl", "show"])
+        powered = "Powered: yes" in out
+        if self.bt_sw:
+            self._syncing = True
+            self.bt_sw.set_active(powered)
+            self._syncing = False
+        if not self.bt_list_box:
+            return
+        while child := self.bt_list_box.get_first_child():
+            self.bt_list_box.remove(child)
+        _r2, paired = run_cmd(["bluetoothctl", "devices", "Paired"])
+        _r3, conns = run_cmd(["bluetoothctl", "devices", "Connected"])
+        conn_macs = {ln.split()[1] for ln in conns.splitlines() if len(ln.split()) >= 2}
+        lines = [ln for ln in paired.splitlines() if ln.startswith("Device ")]
+        if not lines:
+            lbl = Gtk.Label(label="No paired Bluetooth devices", xalign=0)
+            lbl.add_css_class("is-muted")
+            self.bt_list_box.append(lbl)
+            return
+        for ln in lines:
+            parts = ln.split(" ", 2)
+            if len(parts) < 3:
+                continue
+            mac, name = parts[1], parts[2]
+            is_c = mac in conn_macs
+            card = self._card()
+            btn = Gtk.Button(label="Disconnect" if is_c else "Connect")
+            btn.add_css_class("is-tonal-btn" if is_c else "is-pill-btn")
+            btn.connect("clicked", lambda _b, m=mac, c=is_c: self._toggle_bt_dev(m, c))
+            card.append(self._row_line(name, "Connected" if is_c else mac, btn))
+            self.bt_list_box.append(card)
+
+    def _toggle_bt_dev(self, mac: str, connected: bool) -> None:
+        run_cmd(["bluetoothctl", "disconnect" if connected else "connect", mac], timeout=8.0)
+        self._refresh_bt()
+
+    def _refresh_display(self) -> None:
+        rc, b = run_cmd(["qdbus6", "org.kde.Solid.PowerManagement", "/org/kde/Solid/PowerManagement/Actions/BrightnessControl", "org.kde.Solid.PowerManagement.Actions.BrightnessControl.brightness"])
+        rc2, bm = run_cmd(["qdbus6", "org.kde.Solid.PowerManagement", "/org/kde/Solid/PowerManagement/Actions/BrightnessControl", "org.kde.Solid.PowerManagement.Actions.BrightnessControl.brightnessMax"])
+        if rc == 0 and rc2 == 0 and self.br_slider:
+            try:
+                self.br_slider.set_value(int(b) / max(1, int(bm)))
+            except ValueError:
+                pass
+        rc_v, vout = run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+        if rc_v == 0 and self.vol_slider:
+            m = re.search(r"Volume:\s*([\d.]+)", vout)
+            if m:
+                self.vol_slider.set_value(min(1.0, float(m.group(1))))
+            if self.mute_btn:
+                self.mute_btn.set_label("Unmute" if "MUTED" in vout else "Mute")
+        _rn, nout = run_cmd(["qdbus6", "org.kde.KWin", "/org/kde/KWin/NightLight", "org.freedesktop.DBus.Properties.Get", "org.kde.KWin.NightLight", "enabled"])
+        if self.night_sw:
+            self._syncing = True
+            self.night_sw.set_active(nout == "true")
+            self._syncing = False
+
+    def _refresh_lockscreen(self) -> None:
+        if self._iron_mod:
+            try:
+                self.lock_cfg = self._iron_mod.LockScreenManager.read_config()
+                self.lock_wp_path = self._iron_mod.LockScreenManager.get_wallpaper_path()
+                self.lock_wp_surface = self._iron_mod.load_wallpaper_cairo_surface(self.lock_wp_path, 640, 360)
+            except Exception:
+                pass
+        cur = str(self.lock_cfg.get("preset", "pylon-rounded"))
+        self._syncing = True
+        if self.lock_lbl:
+            self.lock_lbl.set_text(f"Active Preset: {cur}")
+        if self.wp_lbl:
+            self.wp_lbl.set_text(f"Wallpaper: {self.lock_wp_path}" if self.lock_wp_path else "Wallpaper: default")
+        for k, b in self.lock_chips.items():
+            b.remove_css_class("is-chip-active")
+            b.remove_css_class("is-chip")
+            b.add_css_class("is-chip-active" if k == cur else "is-chip")
+        if self.lock_font_row and self.lock_fonts:
+            ff = str(self.lock_cfg.get("fontFamily", "Inter"))
+            self.lock_font_row.set_selected(self.lock_fonts.index(ff) if ff in self.lock_fonts else 0)
+        if self.lock_weight_row:
+            cw = str(self.lock_cfg.get("clockWeight", "Bold"))
+            self.lock_weight_row.set_selected(CLOCK_WEIGHTS.index(cw) if cw in CLOCK_WEIGHTS else 3)
+        if self.lock_scale_adj:
+            self.lock_scale_adj.set_value(int(self.lock_cfg.get("clockScale", 100)))
+        if self.lock_scrim_adj:
+            self.lock_scrim_adj.set_value(int(self.lock_cfg.get("scrimOpacity", 38)))
+        if self.lock_greet_sw:
+            self.lock_greet_sw.set_active(bool(self.lock_cfg.get("greetingEnabled", True)))
+        self._syncing = False
+        self._redraw_lock()
+
+    def _refresh_modes(self) -> None:
+        cur_dnd = False
+        cur_mode = "standard"
+        if self._iron_mod:
+            cur_dnd = self._iron_mod.get_dnd()
+            cur_mode = self._iron_mod.ModeManager.get_active_mode()
+        if self.dnd_sw:
+            self._syncing = True
+            self.dnd_sw.set_active(cur_dnd)
+            self._syncing = False
+        for k, b in self.mode_chips.items():
+            b.remove_css_class("is-chip-active")
+            b.remove_css_class("is-chip")
+            b.add_css_class("is-chip-active" if k == cur_mode else "is-chip")
+
+    # ===== HANDLERS =====
+    def _on_wifi_toggle(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if not self._syncing:
+            run_cmd(["nmcli", "radio", "wifi", "on" if state else "off"])
+            GLib.timeout_add(900, lambda: (self._refresh_network(), False)[1])
+        return False
+
+    def _on_bt_toggle(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if not self._syncing:
+            run_cmd(["bluetoothctl", "power", "on" if state else "off"])
+            GLib.timeout_add(800, lambda: (self._refresh_bt(), False)[1])
+        return False
+
+    def _on_night_toggle(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if not self._syncing:
+            run_cmd(["kwriteconfig6", "--notify", "--file", "kwinrc", "--group", "NightColor", "--key", "Active", "true" if state else "false"])
+        return False
+
+    def _on_dnd_toggle(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if not self._syncing and self._iron_mod:
+            self._iron_mod.set_dnd(state)
+        return False
+
+    def _set_brightness(self, frac: float) -> None:
+        pct = max(5, min(100, round(frac * 100)))
+        run_cmd(["brightnessctl", "set", f"{pct}%"])
+
+    def _set_volume(self, frac: float) -> None:
+        run_cmd(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{frac:.2f}"])
+
+    def _on_mute_click(self, _b: Gtk.Button) -> None:
+        run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        self._refresh_display()
+
+    def _on_living_light_toggle(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if not self._syncing:
+            self._apply_profile_async("pylon-garden" if state else "pylon-lavender", None, None)
+        return False
+
+    def _on_sync_kde_toggle(self, _sw: Gtk.Switch, state: bool) -> bool:
+        if not self._syncing and self._iron_mod:
+            self._iron_mod.SystemThemeSync.set_sync_kde_style(state)
+            self._toast("KDE style sync enabled" if state else "KDE style sync disabled (Breeze fallback)")
+        return False
+
+    def _on_pick_lock_wallpaper(self, _b: Gtk.Button) -> None:
+        if not self.win:
+            return
+        dlg = Gtk.FileDialog(title="Choose Lock Screen Wallpaper")
+        flt = Gtk.FileFilter()
+        flt.set_name("Images")
+        for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+            flt.add_pattern(pat)
+        dlg.set_default_filter(flt)
+
+        def done(d: Gtk.FileDialog, res: Any) -> None:
+            try:
+                f = d.open_finish(res)
+                if f and self._iron_mod:
+                    path = f.get_path()
+                    if path:
+                        self.lock_wp_path = path
+                        self.lock_wp_surface = self._iron_mod.load_wallpaper_cairo_surface(path, 640, 360)
+                        if self.wp_lbl:
+                            self.wp_lbl.set_text(f"Wallpaper: {path}")
+                        self._redraw_lock()
+                        self._toast("Preview updated — click Apply Lock Screen to save")
+            except Exception:
+                pass
+
+        dlg.open(self.win, None, done)
+
+
+def main() -> int:
+    page = "wallpaper"
+    for flag in ("--section", "--page"):
+        if flag in sys.argv:
+            idx = sys.argv.index(flag)
+            if idx + 1 < len(sys.argv):
+                page = sys.argv[idx + 1]
+                break
+    app = IronSettingsApp(initial_page=page)
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

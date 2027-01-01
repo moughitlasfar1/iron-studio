@@ -56,7 +56,9 @@ Item {
     readonly property bool isStacked: cfgPreset === "stacked"
     readonly property bool isText: cfgPreset === "text"
     readonly property bool isOne: cfgPreset === "one"
-    readonly property bool isClassic: !isInverted && !isStacked && !isText && !isOne
+    readonly property bool isPylonRounded: cfgPreset === "pylon-rounded"
+    readonly property bool isPylonEditorial: cfgPreset === "pylon-editorial"
+    readonly property bool isClassic: !isInverted && !isStacked && !isText && !isOne && !isPylonRounded && !isPylonEditorial
 
     property date currentTime: new Date()
 
@@ -64,7 +66,7 @@ Item {
         if (!obj || typeof obj !== "object") {
             return;
         }
-        const validPresets = ["classic", "inverted", "stacked", "text", "one"];
+        const validPresets = ["classic", "inverted", "stacked", "text", "one", "pylon-rounded", "pylon-editorial"];
         const p = String(obj.preset || "classic").toLowerCase();
         cfgPreset = validPresets.indexOf(p) >= 0 ? p : "classic";
 
@@ -559,6 +561,117 @@ Item {
                     font.pixelSize: Math.round(15 * lockScreenUi.scaleFactor)
                 }
             }
+
+            // 6. PYLON-ROUNDED (Pixel M3 ultra-bold stacked HH / mm)
+            Column {
+                visible: lockScreenUi.isPylonRounded
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: lockScreenRoot.uiVisible ? Math.round(parent.height * 0.05) : Math.round(parent.height * 0.16)
+                spacing: Math.round(14 * lockScreenUi.scaleFactor)
+
+                Behavior on y { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+
+                Column {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: Math.round(-28 * lockScreenUi.scaleFactor)
+
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: Qt.formatTime(lockScreenUi.currentTime, "HH")
+                        color: "#F4F7FF"
+                        font.family: lockScreenUi.cfgFontFamily
+                        font.pixelSize: Math.round(140 * lockScreenUi.scaleFactor)
+                        font.weight: Font.Black
+                        font.letterSpacing: Math.round(-4.2 * lockScreenUi.scaleFactor)
+                        font.features: ({ "tnum": 1 })
+                    }
+
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: Qt.formatTime(lockScreenUi.currentTime, "mm")
+                        color: lockScreenUi.cfgAccentColor
+                        font.family: lockScreenUi.cfgFontFamily
+                        font.pixelSize: Math.round(140 * lockScreenUi.scaleFactor)
+                        font.weight: Font.Black
+                        font.letterSpacing: Math.round(-4.2 * lockScreenUi.scaleFactor)
+                        font.features: ({ "tnum": 1 })
+                    }
+                }
+
+                Column {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 4
+
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: Qt.formatDate(lockScreenUi.currentTime, "ddd, d MMM yyyy").toUpperCase()
+                        color: Qt.rgba(236 / 255, 235 / 255, 255 / 255, 0.88)
+                        font.family: lockScreenUi.cfgFontFamily
+                        font.pixelSize: Math.round(13 * lockScreenUi.scaleFactor)
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: 2.2
+                    }
+
+                    Text {
+                        visible: lockScreenUi.cfgGreetingEnabled
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: lockScreenUi.greetingText()
+                        color: lockScreenUi.cfgAccentColor
+                        font.family: lockScreenUi.cfgFontFamily
+                        font.pixelSize: Math.round(13 * lockScreenUi.scaleFactor)
+                        font.weight: Font.Medium
+                    }
+                }
+            }
+
+            // 7. PYLON-EDITORIAL (Expressive italic serif stacked HH / mm)
+            Column {
+                visible: lockScreenUi.isPylonEditorial
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: lockScreenRoot.uiVisible ? Math.round(parent.height * 0.06) : Math.round(parent.height * 0.17)
+                spacing: Math.round(14 * lockScreenUi.scaleFactor)
+
+                Behavior on y { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+
+                Column {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: Math.round(-26 * lockScreenUi.scaleFactor)
+
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: Qt.formatTime(lockScreenUi.currentTime, "HH")
+                        color: lockScreenUi.cfgAccentColor
+                        font.family: "Noto Serif"
+                        font.italic: true
+                        font.pixelSize: Math.round(136 * lockScreenUi.scaleFactor)
+                        font.weight: Font.Bold
+                        font.letterSpacing: Math.round(-2.5 * lockScreenUi.scaleFactor)
+                        font.features: ({ "tnum": 1 })
+                    }
+
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: Qt.formatTime(lockScreenUi.currentTime, "mm")
+                        color: Qt.lighter(lockScreenUi.cfgAccentColor, 1.18)
+                        font.family: "Noto Serif"
+                        font.italic: true
+                        font.pixelSize: Math.round(136 * lockScreenUi.scaleFactor)
+                        font.weight: Font.Bold
+                        font.letterSpacing: Math.round(-2.5 * lockScreenUi.scaleFactor)
+                        font.features: ({ "tnum": 1 })
+                    }
+                }
+
+                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: Qt.formatDate(lockScreenUi.currentTime, "dddd, d MMMM").toUpperCase()
+                    color: Qt.rgba(236 / 255, 235 / 255, 255 / 255, 0.86)
+                    font.family: lockScreenUi.cfgFontFamily
+                    font.pixelSize: Math.round(12 * lockScreenUi.scaleFactor)
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: 3.0
+                }
+            }
         }
 
         ListModel {
@@ -583,11 +696,13 @@ Item {
             }
             y: lockScreenUi.isInverted
                 ? Math.round(-parent.height * 0.16)
-                : (lockScreenUi.isStacked
-                    ? Math.round(parent.height * 0.17)
-                    : (lockScreenUi.isText
-                        ? Math.round(parent.height * 0.14)
-                        : Math.round(parent.height * 0.09)))
+                : ((lockScreenUi.isPylonRounded || lockScreenUi.isPylonEditorial)
+                    ? Math.round(parent.height * 0.21)
+                    : (lockScreenUi.isStacked
+                        ? Math.round(parent.height * 0.17)
+                        : (lockScreenUi.isText
+                            ? Math.round(parent.height * 0.14)
+                            : Math.round(parent.height * 0.09))))
             height: lockScreenRoot.height
             focus: true
             opacity: lockScreenRoot.uiVisible ? 1 : 0
@@ -600,8 +715,8 @@ Item {
                 id: mainBlock
                 lockScreenUiVisible: lockScreenRoot.uiVisible
                 ironAccent: lockScreenUi.cfgAccentColor
-                compactPill: lockScreenUi.isInverted || lockScreenUi.isText || lockScreenUi.isOne
-                showUserList: !lockScreenUi.isText && !lockScreenUi.isOne
+                compactPill: lockScreenUi.isInverted || lockScreenUi.isText || lockScreenUi.isOne || lockScreenUi.isPylonRounded || lockScreenUi.isPylonEditorial
+                showUserList: !lockScreenUi.isText && !lockScreenUi.isOne && !lockScreenUi.isPylonRounded && !lockScreenUi.isPylonEditorial
 
                 StackView.onStatusChanged: {
                     if (StackView.status === StackView.Activating) {

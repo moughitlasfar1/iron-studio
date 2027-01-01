@@ -11,7 +11,11 @@
     <entry name="rimColor" type="String"><default>#cdd6f4</default></entry>
     <entry name="rimAlpha" type="Double"><default>0.14</default></entry>
     <entry name="rimWidth" type="Int"><default>1</default></entry>
-    <entry name="accentColor" type="String"><default>#94e2d5</default></entry>
+    <entry name="accentColor" type="String"><default>#B8B4F2</default></entry>
+    <entry name="surfaceColor" type="String"><default>#1E1E38</default></entry>
+    <entry name="rimColor" type="String"><default>#383861</default></entry>
+    <entry name="textColor" type="String"><default>#ECEBFF</default></entry>
+    <entry name="mutedColor" type="String"><default>#A8A4CC</default></entry>
     <entry name="fontFamily" type="String"><default>Space Grotesk</default></entry>
     <entry name="city" type="String"><default>Kenitra</default></entry>
     <entry name="latitude" type="Double"><default>34.261</default></entry>

@@ -13,11 +13,12 @@ Item {
 
     property color activeColor: Kirigami.Theme.highlightColor
     property color activeHoverColor: Qt.lighter(Kirigami.Theme.highlightColor, 1.08)
-    property color inactiveColor: "#151821"
-    property color inactiveHoverColor: "#1c202c"
-    property color fgOnActive: "#0b0d12"
-    property color textColor: "#cdd6f4"
-    property color subtextColor: "#9aa3bd"
+    property color inactiveColor: "#262646"
+    property color inactiveHoverColor: "#32325A"
+    property color borderColor: "#383861"
+    property color fgOnActive: "#1E1E38"
+    property color textColor: "#ECEBFF"
+    property color subtextColor: "#A8A4CC"
 
     signal clicked()
     signal actionClicked()
@@ -26,7 +27,30 @@ Item {
     implicitWidth: 170
 
     readonly property color fgPrimary: active ? fgOnActive : textColor
-    readonly property color fgSecondary: active ? Qt.rgba(11 / 255, 13 / 255, 18 / 255, 0.78) : subtextColor
+    readonly property color fgSecondary: active ? Qt.alpha(fgOnActive, 0.78) : subtextColor
+
+    // Toggle squash transform (pure geometry, zero shaders)
+    onActiveChanged: squashAnim.restart()
+
+    SequentialAnimation {
+        id: squashAnim
+        ParallelAnimation {
+            NumberAnimation { target: tileScale; property: "xScale"; to: 1.06; duration: 75; easing.type: Easing.OutCubic }
+            NumberAnimation { target: tileScale; property: "yScale"; to: 0.94; duration: 75; easing.type: Easing.OutCubic }
+        }
+        ParallelAnimation {
+            NumberAnimation { target: tileScale; property: "xScale"; to: 1.0; duration: 170; easing.type: Easing.OutBack }
+            NumberAnimation { target: tileScale; property: "yScale"; to: 1.0; duration: 170; easing.type: Easing.OutBack }
+        }
+    }
+
+    transform: Scale {
+        id: tileScale
+        origin.x: tile.width / 2
+        origin.y: tile.height / 2
+        xScale: mainMa.pressed ? 0.97 : 1.0
+        yScale: mainMa.pressed ? 0.95 : 1.0
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -35,7 +59,7 @@ Item {
             ? (mainMa.containsMouse ? tile.activeHoverColor : tile.activeColor)
             : (mainMa.containsMouse ? tile.inactiveHoverColor : tile.inactiveColor)
         border.width: 1
-        border.color: tile.active ? "transparent" : Qt.rgba(205 / 255, 214 / 255, 244 / 255, 0.08)
+        border.color: tile.active ? "transparent" : tile.borderColor
 
         Behavior on color { ColorAnimation { duration: 130 } }
     }

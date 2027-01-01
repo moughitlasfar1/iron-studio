@@ -35,6 +35,11 @@ THEME_OPTIONS = [
     ("modern", "Modern", "#0e1116", "#57e389"),
     ("bento", "Bento", "#12151c", "#38bdf8"),
     ("liquid_glass_lite", "Liquid Glass Lite", "#0a0f1a", "#7dd3fc"),
+    ("pylon_expressive", "Pylon Expressive", "#1a120e", "#e86f2c"),
+    ("pylon_lavender", "Pylon Lavender", "#1e1e38", "#b8b4f2"),
+    ("pylon_teal", "Pylon Teal", "#0d383d", "#72e5ef"),
+    ("pylon_berry", "Pylon Berry", "#4a2029", "#f6b0bb"),
+    ("pylon_garden", "Pylon Garden", "#f5f1ec", "#6d6257"),
 ]
 
 
@@ -59,9 +64,25 @@ def open_plasma_settings() -> None:
     )
 
 
+AI_BRIDGE_BIN = Path.home() / ".local/bin/di-ai-bridge"
+
+
+def query_ai_tools(force: bool = False) -> dict:
+    if not AI_BRIDGE_BIN.is_file():
+        return {"detected": [], "activeTool": ""}
+    cmd = [str(AI_BRIDGE_BIN)] + (["--refresh"] if force else [])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return json.loads(r.stdout.strip())
+    except Exception:
+        pass
+    return {"detected": [], "activeTool": ""}
+
+
 def read_di_config() -> dict:
     js = (
-        "var out = {islandVisibilityMode:'smart', islandShape:'pill', themePreset:'pure_black', greetingEnabled:true, hideWhenIdle:false};"
+        "var out = {islandVisibilityMode:'smart', islandShape:'pill', themePreset:'pure_black', greetingEnabled:true, hideWhenIdle:false, aiAutoDetect:true, aiPreferredTool:'auto', aiCompactBadge:true};"
         "desktops().forEach(function (d) {"
         "  d.widgets().forEach(function (w) {"
         "    if (w.type === 'org.eslam.dynamicisland') {"
@@ -73,6 +94,9 @@ def read_di_config() -> dict:
         "      out.greetingEnabled = (String(g) !== 'false');"
         "      var h = w.readConfig('hideWhenIdle', 'false');"
         "      out.hideWhenIdle = (String(h) === 'true');"
+        "      out.aiAutoDetect = (String(w.readConfig('aiAutoDetect', 'true')) !== 'false');"
+        "      out.aiPreferredTool = String(w.readConfig('aiPreferredTool', 'auto') || 'auto');"
+        "      out.aiCompactBadge = (String(w.readConfig('aiCompactBadge', 'true')) !== 'false');"
         "    }"
         "  });"
         "});"
@@ -108,24 +132,53 @@ def write_di_config(updates: dict) -> None:
     )
 
 
+def load_active_studio_palette() -> dict[str, str]:
+    pal = {
+        "bg": "#1e1e38",
+        "surface": "#262646",
+        "rim": "#383861",
+        "accent": "#b8b4f2",
+        "text": "#ecebff",
+    }
+    ap = Path.home() / ".config/iron-studio/active-profile"
+    pdir = Path.home() / ".config/iron-studio/profiles"
+    try:
+        if ap.is_file():
+            pid = ap.read_text(encoding="utf-8").strip()
+            pf = pdir / f"{pid}.json"
+            if pf.is_file():
+                d = json.loads(pf.read_text(encoding="utf-8"))
+                for sk, dk in (("surface_bg", "bg"), ("hover_bg", "surface"), ("rim_color", "rim"), ("accent_color", "accent"), ("text_color", "text")):
+                    if d.get(sk):
+                        pal[dk] = str(d[sk])
+    except Exception:
+        pass
+    return pal
+
+
 def run_gui() -> int:
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
-    from gi.repository import Adw, Gdk, Gtk
+    from gi.repository import Adw, Gdk, GLib, Gtk
 
+    active_file = Path.home() / ".config/iron-studio/active-profile"
     swatch_css = "\n".join(
         f".sw-{tid} {{ background-color: {bg_hex}; border: 2px solid {acc_hex}; }}"
         for tid, _n, bg_hex, acc_hex in THEME_OPTIONS
     )
-    css = """
-    window { background-color: #0e1116; color: #eef2f8; }
-    .swatch { border-radius: 10px; min-width: 24px; min-height: 24px; }
-    .theme-card { border-radius: 14px; padding: 10px 12px; border: 1px solid #232a34; background-color: #14181f; }
-    .theme-card.active { border: 2px solid #57e389; background-color: #18202c; }
-    """ + swatch_css
+
+    def build_css() -> str:
+        pal = load_active_studio_palette()
+        return f"""
+        window {{ background-color: {pal['bg']}; color: {pal['text']}; }}
+        .swatch {{ border-radius: 10px; min-width: 24px; min-height: 24px; }}
+        .theme-card {{ border-radius: 14px; padding: 10px 12px; border: 1px solid {pal['rim']}; background-color: {pal['surface']}; }}
+        .theme-card.active {{ border: 2px solid {pal['accent']}; background-color: {pal['surface']}; }}
+        """ + swatch_css
+
     provider = Gtk.CssProvider()
-    provider.load_from_data(css.encode("utf-8"))
+    provider.load_from_string(build_css())
     Gtk.StyleContext.add_provider_for_display(
         Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
@@ -136,6 +189,24 @@ def run_gui() -> int:
             self.cfg = read_di_config()
             self.theme_buttons: dict[str, Gtk.Button] = {}
             self.toast_overlay: Adw.ToastOverlay | None = None
+            self._profile_sig: tuple[int, int, str] = self._read_sig()
+
+        @staticmethod
+        def _read_sig() -> tuple[int, int, str]:
+            try:
+                if active_file.is_file():
+                    st = active_file.stat()
+                    return (st.st_mtime_ns, st.st_size, active_file.read_text(encoding="utf-8").strip())
+            except Exception:
+                pass
+            return (0, 0, "")
+
+        def _check_profile_change(self) -> bool:
+            sig = self._read_sig()
+            if sig != self._profile_sig and sig[2]:
+                self._profile_sig = sig
+                provider.load_from_string(build_css())
+            return True
 
         def notify(self, text: str) -> None:
             if self.toast_overlay:
@@ -144,7 +215,7 @@ def run_gui() -> int:
         def do_activate(self) -> None:
             win = Adw.ApplicationWindow(application=self)
             win.set_title("Dynamic Island Settings")
-            win.set_default_size(520, 650)
+            win.set_default_size(520, 740)
 
             toolbar = Adw.ToolbarView()
             header = Adw.HeaderBar()
@@ -278,11 +349,86 @@ def run_gui() -> int:
             grp_extra.add(plasma_row)
             box.append(grp_extra)
 
+            # 5. AI Assistant (auto-detected tools only; uninstalled tools stay hidden)
+            grp_ai = Adw.PreferencesGroup(
+                title="AI Assistant",
+                description="Auto-detects installed local AI tools (uninstalled tools like Claude Code stay hidden).",
+            )
+            sw_ai = Adw.SwitchRow(
+                title="Auto-Detect AI Tools",
+                subtitle="Show active installed assistant in Dynamic Island",
+            )
+            sw_ai.set_active(bool(self.cfg.get("aiAutoDetect", True)))
+            sw_ai.connect(
+                "notify::active",
+                lambda r, _p: (
+                    write_di_config({"aiAutoDetect": bool(r.get_active())}),
+                    self.notify("AI auto-detect enabled" if r.get_active() else "AI auto-detect disabled"),
+                ),
+            )
+            grp_ai.add(sw_ai)
+
+            sw_ai_badge = Adw.SwitchRow(
+                title="Compact Pill Badge",
+                subtitle="Show active AI status badge (e.g. AGY · active) on the closed pill",
+            )
+            sw_ai_badge.set_active(bool(self.cfg.get("aiCompactBadge", True)))
+            sw_ai_badge.connect(
+                "notify::active",
+                lambda r, _p: (
+                    write_di_config({"aiCompactBadge": bool(r.get_active())}),
+                    self.notify("Compact AI badge enabled" if r.get_active() else "Compact AI badge hidden"),
+                ),
+            )
+            grp_ai.add(sw_ai_badge)
+
+            ai_state = {"keys": ["auto"], "syncing": False}
+            pref_row = Adw.ComboRow(title="Preferred Tool")
+            status_row = Adw.ActionRow(title="Detected Tools", subtitle="Scanning…")
+
+            def populate_ai(force: bool = False) -> None:
+                payload = query_ai_tools(force=force)
+                tools = payload.get("detected") or []
+                ai_state["keys"] = ["auto"] + [t["id"] for t in tools]
+                labels = ["Auto (Antigravity first)"] + [t["name"] for t in tools]
+                ai_state["syncing"] = True
+                pref_row.set_model(Gtk.StringList.new(labels))
+                cur_pref = str(self.cfg.get("aiPreferredTool") or "auto")
+                pref_row.set_selected(ai_state["keys"].index(cur_pref) if cur_pref in ai_state["keys"] else 0)
+                ai_state["syncing"] = False
+                if tools:
+                    summary = " | ".join(f"{t['name']}: {t.get('usage', t.get('status', 'ready'))}" for t in tools)
+                else:
+                    summary = "No supported AI tools detected"
+                status_row.set_subtitle(summary)
+
+            def on_pref(r: Adw.ComboRow, _pspec) -> None:
+                if ai_state["syncing"]:
+                    return
+                idx = r.get_selected()
+                if 0 <= idx < len(ai_state["keys"]):
+                    key = ai_state["keys"][idx]
+                    self.cfg["aiPreferredTool"] = key
+                    write_di_config({"aiPreferredTool": key})
+                    self.notify(f"Preferred AI: {key}")
+
+            pref_row.connect("notify::selected", on_pref)
+            grp_ai.add(pref_row)
+
+            btn_ai_refresh = Gtk.Button(label="Refresh")
+            btn_ai_refresh.set_valign(Gtk.Align.CENTER)
+            btn_ai_refresh.connect("clicked", lambda _b: (populate_ai(True), self.notify("AI tool detection refreshed")))
+            status_row.add_suffix(btn_ai_refresh)
+            grp_ai.add(status_row)
+            populate_ai(False)
+            box.append(grp_ai)
+
             clamp.set_child(box)
             scroll.set_child(clamp)
             self.toast_overlay.set_child(scroll)
             toolbar.set_content(self.toast_overlay)
             win.set_content(toolbar)
+            GLib.timeout_add(1500, self._check_profile_change)
             win.present()
 
     app = SettingsApp()
@@ -293,4 +439,9 @@ if __name__ == "__main__":
     if "--plasma" in sys.argv:
         open_plasma_settings()
         sys.exit(0)
+    if "--legacy-gui" not in sys.argv:
+        import os
+        _target = Path.home() / ".local/bin/iron-settings"
+        if _target.is_file():
+            os.execv(str(_target), [str(_target), "--section", "dynamic-island"])
     sys.exit(run_gui())

@@ -1,0 +1,2530 @@
+#!/usr/bin/env python3
+"""Iron Files — Material 3 Expressive / Pylon OS File Manager (GTK4 + Libadwaita + Cairo).
+
+Zero shaders, zero blur, live Iron Studio profile syncing across all 9 profiles.
+Preserves native Dolphin with an "Open in Dolphin" action for advanced/root/SFTP tasks.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import datetime
+import hashlib
+import json
+import math
+import mimetypes
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+HOME = Path.home()
+PROFILES_DIR = HOME / ".config/iron-studio/profiles"
+ACTIVE_PROFILE_FILE = HOME / ".config/iron-studio/active-profile"
+CONFIG_DIR = HOME / ".config/iron-files"
+BOOKMARKS_FILE = CONFIG_DIR / "bookmarks.json"
+CACHE_DIR = HOME / ".cache/iron-files/thumbs"
+TRASH_DIR = HOME / ".local/share/Trash"
+TRASH_FILES = TRASH_DIR / "files"
+TRASH_INFO = TRASH_DIR / "info"
+DOC_SEARCH_BIN = HOME / ".local/bin/spotlight-doc-search"
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif"}
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ogv"}
+
+PLACES_DEF = [
+    ("Home", str(HOME), "user-home-symbolic", "#60a5fa", "#111827"),
+    ("Desktop", str(HOME / "Desktop"), "user-desktop-symbolic", "#a78bfa", "#111827"),
+    ("Documents", str(HOME / "Documents"), "folder-documents-symbolic", "#34d399", "#111827"),
+    ("Downloads", str(HOME / "Downloads"), "folder-download-symbolic", "#fbbf24", "#111827"),
+    ("Pictures", str(HOME / "Pictures"), "folder-pictures-symbolic", "#f472b6", "#111827"),
+    ("Videos", str(HOME / "Videos"), "folder-videos-symbolic", "#fb923c", "#111827"),
+    ("Trash", "trash://", "user-trash-symbolic", "#f87171", "#111827"),
+]
+
+
+def hex_to_rgb(hx: str) -> tuple[int, int, int]:
+    h = (hx or "").strip().lstrip("#")
+    if len(h) != 6:
+        return (184, 180, 242)
+    try:
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except ValueError:
+        return (184, 180, 242)
+
+
+def hex_to_rgb_f(hx: str) -> tuple[float, float, float]:
+    r, g, b = hex_to_rgb(hx)
+    return (r / 255.0, g / 255.0, b / 255.0)
+
+
+def luma(hx: str) -> float:
+    r, g, b = hex_to_rgb(hx)
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+
+
+def mix_hex(base: str, tint: str, w: float) -> str:
+    br, bg, bb = hex_to_rgb(base)
+    tr, tg, tb = hex_to_rgb(tint)
+    return f"#{round(br * (1 - w) + tr * w):02x}{round(bg * (1 - w) + tg * w):02x}{round(bb * (1 - w) + tb * w):02x}"
+
+
+def load_active_profile_id() -> str:
+    try:
+        if ACTIVE_PROFILE_FILE.is_file():
+            pid = ACTIVE_PROFILE_FILE.read_text(encoding="utf-8").strip()
+            if pid and (PROFILES_DIR / f"{pid}.json").is_file():
+                return pid
+    except Exception:
+        pass
+    return "pylon-lavender"
+
+
+def load_profile_dict(pid: str | None = None) -> dict[str, Any]:
+    target = pid or load_active_profile_id()
+    p = PROFILES_DIR / f"{target}.json"
+    if p.is_file():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d.setdefault("id", target)
+            return d
+        except Exception:
+            pass
+    return {
+        "id": "pylon-lavender",
+        "name": "Pylon Lavender",
+        "surface_bg": "#1E1E38",
+        "hover_bg": "#262646",
+        "rim_color": "#383861",
+        "accent_color": "#B8B4F2",
+        "secondary_accent": "#F2B8D0",
+        "text_color": "#ECEBFF",
+        "muted_color": "#A8A4CC",
+        "uiRadius": 24,
+    }
+
+
+def palette_from_profile(prof: dict[str, Any]) -> dict[str, Any]:
+    bg = prof.get("surface_bg", "#1E1E38")
+    surf = prof.get("hover_bg", mix_hex(bg, "#ffffff", 0.06))
+    rim = prof.get("rim_color", "#383861")
+    acc = prof.get("accent_color", "#B8B4F2")
+    acc2 = prof.get("secondary_accent", mix_hex(acc, "#ffffff", 0.25))
+    text = prof.get("text_color", "#ECEBFF")
+    muted = prof.get("muted_color", "#A8A4CC")
+    is_light = luma(bg) > 0.58
+    on_acc = "#1E1E38" if luma(acc) > 0.58 else "#FFFFFF"
+    rad = max(12, min(26, int(prof.get("uiRadius", 24))))
+    danger = "#d93848" if is_light else "#f38ba8"
+    return {
+        "id": prof.get("id", "pylon-lavender"),
+        "name": prof.get("name", "Pylon Lavender"),
+        "bg": bg,
+        "surf": surf,
+        "rim": rim,
+        "accent": acc,
+        "accent2": acc2,
+        "text": text,
+        "muted": muted,
+        "danger": danger,
+        "is_light": is_light,
+        "on_acc": on_acc,
+        "radius": rad,
+        "sidebar_bg": mix_hex(bg, "#000000" if not is_light else "#dfd8ce", 0.06),
+        "surf_hover": mix_hex(surf, acc, 0.14),
+    }
+
+
+def make_files_css(pal: dict[str, Any]) -> str:
+    r, g, b = hex_to_rgb(pal["accent"])
+    rr, rg, rb = hex_to_rgb(pal["rim"])
+    rad = pal["radius"]
+    card_rad = max(12, min(20, rad - 4))
+    bg = pal["bg"]
+    surf = pal["surf"]
+    s_bg = pal["sidebar_bg"]
+    s_hov = pal["surf_hover"]
+    text = pal["text"]
+    muted = pal["muted"]
+    acc = pal["accent"]
+    acc2 = pal["accent2"]
+    on_acc = pal["on_acc"]
+    danger = pal["danger"]
+
+    badge_css = "\n".join(
+        f".if-badge-{lbl.lower()} {{ background-color: {bgc}; color: {fgc}; }}"
+        for lbl, _p, _ic, bgc, fgc in PLACES_DEF
+    )
+    return f"""
+    @define-color accent_color {acc};
+    @define-color accent_bg_color {acc};
+    @define-color accent_fg_color {on_acc};
+    @define-color window_bg_color {bg};
+    @define-color window_fg_color {text};
+    @define-color view_bg_color {bg};
+    @define-color view_fg_color {text};
+    @define-color popover_bg_color {surf};
+    @define-color popover_fg_color {text};
+    @define-color dialog_bg_color {surf};
+    @define-color dialog_fg_color {text};
+    * {{
+        text-shadow: none;
+    }}
+    window, .background {{
+        background-color: {bg};
+        color: {text};
+    }}
+    headerbar {{
+        background-color: {bg};
+        border-bottom: 1px solid rgba({rr}, {rg}, {rb}, 0.72);
+        box-shadow: none;
+        padding: 4px 10px;
+    }}
+    .if-sidebar {{
+        background-color: {s_bg};
+        border-right: 1px solid rgba({rr}, {rg}, {rb}, 0.72);
+        padding: 12px 10px;
+    }}
+    .if-section-lbl {{
+        font-size: 11px;
+        font-weight: 700;
+        color: {muted};
+        letter-spacing: 0.7px;
+        padding: 6px 10px 2px 10px;
+    }}
+    .if-nav-btn {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 999px;
+        padding: 6px 10px;
+        min-height: 38px;
+        color: {text};
+        box-shadow: none;
+        transition: all 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    .if-nav-btn:hover {{
+        background-color: {s_hov};
+    }}
+    .if-nav-btn-active {{
+        background-color: {acc};
+        border: 1px solid {acc};
+        border-radius: 999px;
+        padding: 6px 10px;
+        min-height: 38px;
+        color: {on_acc};
+        font-weight: 700;
+        box-shadow: none;
+    }}
+    .if-nav-btn-active label {{
+        color: {on_acc};
+        font-weight: 700;
+    }}
+    .if-badge {{
+        min-width: 26px;
+        min-height: 26px;
+        border-radius: 999px;
+    }}
+    .if-badge-bm {{
+        background-color: {acc2};
+        color: {on_acc};
+    }}
+    .if-badge-dev {{
+        background-color: rgba({r}, {g}, {b}, 0.24);
+        color: {acc};
+    }}
+    {badge_css}
+    .if-pill-btn {{
+        background-color: {surf};
+        color: {text};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.85);
+        border-radius: 999px;
+        padding: 4px 10px;
+        min-height: 32px;
+        min-width: 32px;
+        box-shadow: none;
+        transition: all 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    .if-pill-btn:hover {{
+        background-color: {s_hov};
+        border-color: {acc};
+    }}
+    .if-pill-btn:disabled {{
+        opacity: 0.42;
+    }}
+    .if-star-on {{
+        background-color: rgba({r}, {g}, {b}, 0.22);
+        color: {acc};
+        border-color: {acc};
+    }}
+    .if-crumb-bar {{
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.85);
+        border-radius: 999px;
+        padding: 2px 6px;
+        min-height: 34px;
+    }}
+    .if-crumb-seg {{
+        background-color: transparent;
+        border: none;
+        border-radius: 999px;
+        padding: 2px 8px;
+        min-height: 26px;
+        color: {text};
+        font-weight: 600;
+        box-shadow: none;
+    }}
+    .if-crumb-seg:hover {{
+        background-color: rgba({r}, {g}, {b}, 0.16);
+    }}
+    .if-crumb-sep {{
+        color: {muted};
+        font-weight: 600;
+    }}
+    .if-search-bar {{
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.90);
+        border-radius: 999px;
+        padding: 3px 8px 3px 12px;
+    }}
+    .if-search-entry {{
+        background-color: transparent;
+        border: none;
+        box-shadow: none;
+        color: {text};
+    }}
+    .if-chip {{
+        background-color: transparent;
+        color: {muted};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.78);
+        border-radius: 999px;
+        padding: 2px 10px;
+        min-height: 24px;
+        font-size: 11px;
+        font-weight: 700;
+        box-shadow: none;
+    }}
+    .if-chip-on {{
+        background-color: {acc};
+        color: {on_acc};
+        border: 1px solid {acc};
+        border-radius: 999px;
+        padding: 2px 10px;
+        min-height: 24px;
+        font-size: 11px;
+        font-weight: 700;
+        box-shadow: none;
+    }}
+    .if-tab-strip {{
+        background-color: {s_bg};
+        border-bottom: 1px solid rgba({rr}, {rg}, {rb}, 0.65);
+        padding: 5px 12px;
+    }}
+    .if-tab-pill {{
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.72);
+        border-radius: 999px;
+        padding: 2px 6px 2px 12px;
+        color: {muted};
+    }}
+    .if-tab-pill-active {{
+        background-color: {acc};
+        border: 1px solid {acc};
+        border-radius: 999px;
+        padding: 2px 6px 2px 12px;
+        color: {on_acc};
+    }}
+    .if-tab-pill-active label {{
+        color: {on_acc};
+        font-weight: 700;
+    }}
+    flowbox, listbox, list, .view, scrolledwindow, viewport, stack {{
+        background-color: {bg};
+    }}
+    .if-sidebar scrolledwindow, .if-sidebar viewport, .if-sidebar list {{
+        background-color: {s_bg};
+    }}
+    .if-tab-strip, .if-status-bar {{
+        background-color: {s_bg};
+    }}
+    flowboxchild {{
+        background-color: transparent;
+        border-radius: {card_rad}px;
+        padding: 4px;
+        outline: none;
+    }}
+    flowboxchild > .if-card {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: {card_rad}px;
+        padding: 10px 8px 8px 8px;
+        transition: all 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    flowboxchild:hover > .if-card {{
+        background-color: {s_hov};
+        border-color: rgba({rr}, {rg}, {rb}, 0.85);
+    }}
+    flowboxchild:selected > .if-card {{
+        background-color: {acc};
+        border-color: {acc};
+    }}
+    flowboxchild:selected > .if-card label {{
+        color: {on_acc};
+        font-weight: 700;
+    }}
+    row.if-list-row {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: {max(10, card_rad - 4)}px;
+        padding: 5px 10px;
+        margin: 1px 0;
+        transition: all 110ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    row.if-list-row:hover {{
+        background-color: {s_hov};
+        border-color: rgba({rr}, {rg}, {rb}, 0.72);
+    }}
+    row.if-list-row:selected {{
+        background-color: {acc};
+        border-color: {acc};
+    }}
+    row.if-list-row:selected label {{
+        color: {on_acc};
+        font-weight: 700;
+    }}
+    .if-skel {{
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.45);
+        border-radius: {card_rad}px;
+    }}
+    .if-thumb-frame {{
+        border-radius: 12px;
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.65);
+    }}
+    .if-status-bar {{
+        background-color: {s_bg};
+        border-top: 1px solid rgba({rr}, {rg}, {rb}, 0.65);
+        padding: 6px 14px;
+    }}
+    .if-status-pill {{
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.80);
+        border-radius: 999px;
+        padding: 3px 12px;
+        color: {muted};
+        font-size: 12px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }}
+    .if-muted {{
+        color: {muted};
+        font-size: 12px;
+    }}
+    .if-tnum {{
+        font-variant-numeric: tabular-nums;
+    }}
+    popover.background > contents {{
+        background-color: {surf};
+        color: {text};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.95);
+        border-radius: {max(14, rad - 4)}px;
+        padding: 6px;
+        box-shadow: none;
+    }}
+    .if-menu-btn {{
+        background-color: transparent;
+        border: none;
+        border-radius: 12px;
+        padding: 7px 12px;
+        color: {text};
+        box-shadow: none;
+    }}
+    .if-menu-btn:hover {{
+        background-color: {s_hov};
+    }}
+    .if-menu-danger {{
+        color: {danger};
+    }}
+    progressbar.if-prog trough {{
+        background-color: rgba({rr}, {rg}, {rb}, 0.40);
+        border-radius: 999px;
+        min-height: 5px;
+    }}
+    progressbar.if-prog progress {{
+        background-color: {acc};
+        border-radius: 999px;
+        min-height: 5px;
+    }}
+    """
+
+
+def format_size(n: int) -> str:
+    if n < 0:
+        return "—"
+    if n < 1024:
+        return f"{n} B"
+    val = float(n)
+    for unit in ("KB", "MB", "GB", "TB"):
+        val /= 1024.0
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if val < 10 else f"{val:.0f} {unit}"
+    return f"{n} B"
+
+
+def format_mtime(ts: float) -> str:
+    try:
+        dt = datetime.datetime.fromtimestamp(ts)
+        now = datetime.datetime.now()
+        if dt.date() == now.date():
+            return dt.strftime("Today %H:%M")
+        if dt.year == now.year:
+            return dt.strftime("%d %b %H:%M")
+        return dt.strftime("%d %b %Y")
+    except Exception:
+        return "—"
+
+
+def unique_dest_path(target_dir: Path, name: str) -> Path:
+    cand = target_dir / name
+    if not cand.exists() and not cand.is_symlink():
+        return cand
+    stem = cand.stem if not cand.is_dir() else name
+    suf = cand.suffix if not cand.is_dir() else ""
+    idx = 1
+    while True:
+        tag = " (copy)" if idx == 1 else f" (copy {idx})"
+        nxt = target_dir / f"{stem}{tag}{suf}"
+        if not nxt.exists() and not nxt.is_symlink():
+            return nxt
+        idx += 1
+
+
+def icon_name_for_path(p: Path, is_dir: bool) -> str:
+    if is_dir:
+        nm = p.name.lower()
+        if p == HOME:
+            return "user-home"
+        if nm == "desktop":
+            return "user-desktop"
+        if nm == "documents":
+            return "folder-documents"
+        if nm == "downloads":
+            return "folder-download"
+        if nm == "pictures":
+            return "folder-pictures"
+        if nm == "videos":
+            return "folder-videos"
+        if nm == "music":
+            return "folder-music"
+        return "folder"
+    ext = p.suffix.lower()
+    if ext in IMAGE_EXTS:
+        return "image-x-generic"
+    if ext in VIDEO_EXTS:
+        return "video-x-generic"
+    if ext in {".mp3", ".flac", ".ogg", ".wav", ".m4a", ".opus"}:
+        return "audio-x-generic"
+    if ext == ".pdf":
+        return "application-pdf"
+    if ext in {".zip", ".tar", ".gz", ".xz", ".zst", ".7z", ".rar"}:
+        return "package-x-generic"
+    if ext in {".py", ".js", ".ts", ".qml", ".rs", ".c", ".cpp", ".h", ".sh", ".json", ".xml", ".yaml", ".yml", ".toml"}:
+        return "text-x-script"
+    if ext in {".md", ".txt", ".csv", ".log"}:
+        return "text-x-generic"
+    if ext in {".doc", ".docx", ".odt"}:
+        return "x-office-document"
+    if ext in {".xls", ".xlsx", ".ods"}:
+        return "x-office-spreadsheet"
+    if ext in {".appimage", ".desktop"}:
+        return "application-x-executable"
+    return "text-x-generic"
+
+
+def thumb_cache_file(src: Path, mtime: float) -> Path:
+    key = hashlib.sha1(f"{src}:{int(mtime)}:{src.stat().st_size if src.exists() else 0}".encode()).hexdigest()
+    return CACHE_DIR / f"{key}.png"
+
+
+def generate_thumbnail(src: Path, mtime: float) -> Path | None:
+    ext = src.suffix.lower()
+    if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
+        return None
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    dst = thumb_cache_file(src, mtime)
+    if dst.is_file() and dst.stat().st_size > 0:
+        return dst
+    try:
+        if ext in IMAGE_EXTS:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(src), 112, 112, True)
+            tmp = dst.with_suffix(".tmp.png")
+            pb.savev(str(tmp), "png", [], [])
+            os.replace(tmp, dst)
+            return dst
+        if ext in VIDEO_EXTS and shutil.which("ffmpegthumbnailer"):
+            tmp = dst.with_suffix(".tmp.png")
+            r = subprocess.run(
+                ["ffmpegthumbnailer", "-i", str(src), "-o", str(tmp), "-s", "128", "-q", "6"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4.0,
+            )
+            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                os.replace(tmp, dst)
+                return dst
+            tmp.unlink(missing_ok=True)
+    except Exception:
+        return None
+    return None
+
+
+def trash_file_with_undo(path: Path) -> dict[str, str] | None:
+    """Move path to Trash via Gio.File.trash and return undo metadata."""
+    before = set()
+    if TRASH_INFO.is_dir():
+        before = {f.name for f in TRASH_INFO.iterdir() if f.name.endswith(".trashinfo")}
+    gf = Gio.File.new_for_path(str(path))
+    gf.trash(None)
+    # Match the exact created .trashinfo file for reliable Undo restore
+    orig_enc = urllib.parse.quote(str(path), safe="/")
+    best_info: Path | None = None
+    if TRASH_INFO.is_dir():
+        candidates = [f for f in TRASH_INFO.iterdir() if f.name.endswith(".trashinfo")]
+        new_ones = [f for f in candidates if f.name not in before]
+        for pool in (new_ones, sorted(candidates, key=lambda x: x.stat().st_mtime, reverse=True)):
+            for info_p in pool:
+                try:
+                    txt = info_p.read_text(encoding="utf-8", errors="ignore")
+                    if f"Path={orig_enc}" in txt or f"Path={path}" in txt:
+                        best_info = info_p
+                        break
+                except Exception:
+                    continue
+            if best_info:
+                break
+    if best_info:
+        tname = best_info.name[:-len(".trashinfo")]
+        return {"trash_name": tname, "orig_path": str(path)}
+    return None
+
+
+def restore_from_trash(trash_name: str, orig_path: str | None = None) -> Path | None:
+    info_p = TRASH_INFO / f"{trash_name}.trashinfo"
+    data_p = TRASH_FILES / trash_name
+    if not data_p.exists() and not data_p.is_symlink():
+        return None
+    target_str = orig_path or ""
+    if not target_str and info_p.is_file():
+        for ln in info_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln.startswith("Path="):
+                target_str = urllib.parse.unquote(ln[5:])
+                break
+    if not target_str:
+        target_str = str(HOME / trash_name)
+    dst = Path(target_str)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst = unique_dest_path(dst.parent, dst.name)
+    shutil.move(str(data_p), str(dst))
+    info_p.unlink(missing_ok=True)
+    return dst
+
+
+def list_trash_entries() -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    if not TRASH_FILES.is_dir():
+        return entries
+    for p in sorted(TRASH_FILES.iterdir(), key=lambda x: x.name.lower()):
+        info_p = TRASH_INFO / f"{p.name}.trashinfo"
+        orig_path = ""
+        if info_p.is_file():
+            for ln in info_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("Path="):
+                    orig_path = urllib.parse.unquote(ln[5:])
+                    break
+        try:
+            st = p.lstat()
+            is_dir = p.is_dir()
+            entries.append({
+                "name": p.name,
+                "path": p,
+                "trash_name": p.name,
+                "orig_path": orig_path or str(HOME / p.name),
+                "is_dir": is_dir,
+                "size": 0 if is_dir else st.st_size,
+                "mtime": st.st_mtime,
+                "ext": p.suffix.lower(),
+            })
+        except OSError:
+            continue
+    return entries
+
+
+def load_bookmarks() -> list[str]:
+    try:
+        if BOOKMARKS_FILE.is_file():
+            raw = json.loads(BOOKMARKS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return [str(p) for p in raw if isinstance(p, str)]
+    except Exception:
+        pass
+    return []
+
+
+def save_bookmarks(items: list[str]) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = BOOKMARKS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, BOOKMARKS_FILE)
+
+
+def detect_devices() -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    vm = Gio.VolumeMonitor.get()
+    for m in vm.get_mounts():
+        root = m.get_root()
+        if not root:
+            continue
+        p = root.get_path()
+        if p and p not in seen:
+            seen.add(p)
+            found.append((m.get_name() or Path(p).name, p))
+    if not found:
+        try:
+            r = subprocess.run(
+                ["lsblk", "-J", "-o", "NAME,LABEL,MOUNTPOINT,SIZE,TYPE"],
+                capture_output=True, text=True, timeout=0.6,
+            )
+            if r.returncode == 0:
+                data = json.loads(r.stdout)
+
+                def walk(nodes: list[dict[str, Any]]) -> None:
+                    for n in nodes or []:
+                        mp = str(n.get("mountpoint") or "")
+                        if mp.startswith("/run/media/") or mp.startswith("/mnt/"):
+                            if mp not in seen:
+                                seen.add(mp)
+                                lbl = str(n.get("label") or Path(mp).name)
+                                sz = str(n.get("size") or "")
+                                found.append((f"{lbl} ({sz})" if sz else lbl, mp))
+                        walk(n.get("children") or [])
+
+                walk(data.get("blockdevices") or [])
+        except Exception:
+            pass
+    if "/" not in seen:
+        found.append(("System (/)", "/"))
+    return found
+
+
+def draw_round_rect(ctx: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+    rad = max(0.0, min(r, w / 2.0, h / 2.0))
+    ctx.new_sub_path()
+    ctx.arc(x + w - rad, y + rad, rad, -math.pi / 2.0, 0.0)
+    ctx.arc(x + w - rad, y + h - rad, rad, 0.0, math.pi / 2.0)
+    ctx.arc(x + rad, y + h - rad, rad, math.pi / 2.0, math.pi)
+    ctx.arc(x + rad, y + rad, rad, math.pi, 3.0 * math.pi / 2.0)
+    ctx.close_path()
+
+
+class ViewGlideToggle(Gtk.DrawingArea):
+    """Tab-pill-glide segmented toggle for Grid / List (pure Cairo, zero shaders)."""
+
+    def __init__(self, pal: dict[str, Any], on_change: Callable[[str], None]) -> None:
+        super().__init__()
+        self.pal = pal
+        self.on_change = on_change
+        self.mode = "grid"
+        self.pos = 0.0  # 0.0 = grid, 1.0 = list
+        self.target = 0.0
+        self._anim_id = 0
+        self.set_content_width(92)
+        self.set_content_height(34)
+        self.set_draw_func(self._draw)
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", self._on_press)
+        self.add_controller(click)
+
+    def set_palette(self, pal: dict[str, Any]) -> None:
+        self.pal = pal
+        self.queue_draw()
+
+    def set_mode(self, mode: str, notify: bool = False) -> None:
+        m = "list" if mode == "list" else "grid"
+        self.mode = m
+        self.target = 1.0 if m == "list" else 0.0
+        if not self._anim_id:
+            self._anim_id = GLib.timeout_add(16, self._step)
+        if notify:
+            self.on_change(m)
+
+    def _on_press(self, _g: Gtk.GestureClick, _n: int, x: float, _y: float) -> None:
+        w = max(1.0, float(self.get_width()))
+        self.set_mode("grid" if x < w / 2.0 else "list", notify=True)
+
+    def _step(self) -> bool:
+        diff = self.target - self.pos
+        if abs(diff) < 0.02:
+            self.pos = self.target
+            self._anim_id = 0
+            self.queue_draw()
+            return False
+        self.pos += diff * 0.28
+        self.queue_draw()
+        return True
+
+    def _draw(self, _a: Gtk.DrawingArea, ctx: cairo.Context, w: int, h: int) -> None:
+        pad = 3.0
+        bg_r, bg_g, bg_b = hex_to_rgb_f(self.pal["surf"])
+        rm_r, rm_g, rm_b = hex_to_rgb_f(self.pal["rim"])
+        ac_r, ac_g, ac_b = hex_to_rgb_f(self.pal["accent"])
+        oa_r, oa_g, oa_b = hex_to_rgb_f(self.pal["on_acc"])
+        mt_r, mt_g, mt_b = hex_to_rgb_f(self.pal["muted"])
+
+        draw_round_rect(ctx, 0.5, 0.5, w - 1, h - 1, h / 2.0)
+        ctx.set_source_rgba(bg_r, bg_g, bg_b, 1.0)
+        ctx.fill_preserve()
+        ctx.set_source_rgba(rm_r, rm_g, rm_b, 0.90)
+        ctx.set_line_width(1.0)
+        ctx.stroke()
+
+        seg_w = (w - pad * 2) / 2.0
+        pill_x = pad + seg_w * self.pos
+        draw_round_rect(ctx, pill_x, pad, seg_w, h - pad * 2, (h - pad * 2) / 2.0)
+        ctx.set_source_rgba(ac_r, ac_g, ac_b, 1.0)
+        ctx.fill()
+
+        # Draw crisp 2x2 grid icon (left)
+        gx = pad + seg_w * 0.5
+        gy = h * 0.5
+        g_col = (
+            oa_r * (1 - self.pos) + mt_r * self.pos,
+            oa_g * (1 - self.pos) + mt_g * self.pos,
+            oa_b * (1 - self.pos) + mt_b * self.pos,
+        )
+        ctx.set_source_rgb(*g_col)
+        for dx in (-5.0, 1.0):
+            for dy in (-5.0, 1.0):
+                draw_round_rect(ctx, gx + dx, gy + dy, 4.2, 4.2, 1.1)
+                ctx.fill()
+
+        # Draw crisp 3-line list icon (right)
+        lx = pad + seg_w * 1.5
+        ly = h * 0.5
+        l_col = (
+            mt_r * (1 - self.pos) + oa_r * self.pos,
+            mt_g * (1 - self.pos) + oa_g * self.pos,
+            mt_b * (1 - self.pos) + oa_b * self.pos,
+        )
+        ctx.set_source_rgb(*l_col)
+        for dy in (-4.5, 0.0, 4.5):
+            draw_round_rect(ctx, lx - 6.0, ly + dy - 1.0, 12.0, 2.0, 1.0)
+            ctx.fill()
+
+
+class HoldConfirmButton(Gtk.DrawingArea):
+    """Hold-to-confirm destructive pill button with inline Cairo progress fill."""
+
+    def __init__(self, label: str, pal: dict[str, Any], on_confirm: Callable[[], None], duration_ms: int = 1100) -> None:
+        super().__init__()
+        self.label = label
+        self.pal = pal
+        self.on_confirm = on_confirm
+        self.duration_ms = max(400, duration_ms)
+        self.holding = False
+        self.progress = 0.0
+        self._start_t = 0.0
+        self._timer_id = 0
+        self.set_content_width(188)
+        self.set_content_height(38)
+        self.set_draw_func(self._draw)
+
+        press = Gtk.GestureClick()
+        press.connect("pressed", self._on_press)
+        press.connect("released", self._on_release)
+        press.connect("stopped", self._on_release)
+        self.add_controller(press)
+
+    def set_palette(self, pal: dict[str, Any]) -> None:
+        self.pal = pal
+        self.queue_draw()
+
+    def _on_press(self, *_args: Any) -> None:
+        self.holding = True
+        self._start_t = time.monotonic()
+        if not self._timer_id:
+            self._timer_id = GLib.timeout_add(16, self._tick)
+
+    def _on_release(self, *_args: Any) -> None:
+        if not self.holding:
+            return
+        self.holding = False
+        if not self._timer_id:
+            self._timer_id = GLib.timeout_add(16, self._tick)
+
+    def _tick(self) -> bool:
+        if self.holding:
+            elapsed_ms = (time.monotonic() - self._start_t) * 1000.0
+            self.progress = min(1.0, elapsed_ms / self.duration_ms)
+            self.queue_draw()
+            if self.progress >= 1.0:
+                self.holding = False
+                self._timer_id = 0
+                self.on_confirm()
+                return False
+            return True
+        if self.progress > 0.01:
+            self.progress = max(0.0, self.progress - 0.08)
+            self.queue_draw()
+            return True
+        self.progress = 0.0
+        self._timer_id = 0
+        self.queue_draw()
+        return False
+
+    def _draw(self, _a: Gtk.DrawingArea, ctx: cairo.Context, w: int, h: int) -> None:
+        dg_r, dg_g, dg_b = hex_to_rgb_f(self.pal["danger"])
+        sf_r, sf_g, sf_b = hex_to_rgb_f(self.pal["surf"])
+        tx_r, tx_g, tx_b = hex_to_rgb_f(self.pal["text"])
+
+        draw_round_rect(ctx, 1, 1, w - 2, h - 2, (h - 2) / 2.0)
+        ctx.set_source_rgba(sf_r, sf_g, sf_b, 1.0)
+        ctx.fill_preserve()
+        ctx.set_source_rgba(dg_r, dg_g, dg_b, 0.72)
+        ctx.set_line_width(1.2)
+        ctx.stroke()
+
+        if self.progress > 0.0:
+            ctx.save()
+            draw_round_rect(ctx, 1, 1, w - 2, h - 2, (h - 2) / 2.0)
+            ctx.clip()
+            ctx.rectangle(1, 1, (w - 2) * self.progress, h - 2)
+            ctx.set_source_rgba(dg_r, dg_g, dg_b, 0.92)
+            ctx.fill()
+            ctx.restore()
+
+        ctx.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(12.5)
+        txt = f"{self.label} ({int(self.progress * 100)}%)" if self.progress > 0.05 else self.label
+        ext = ctx.text_extents(txt)
+        if self.progress > 0.52:
+            ctx.set_source_rgb(0.08, 0.08, 0.12)
+        else:
+            ctx.set_source_rgb(tx_r, tx_g, tx_b)
+        ctx.move_to((w - ext.width) / 2.0 - ext.x_bearing, (h - ext.height) / 2.0 - ext.y_bearing)
+        ctx.show_text(txt)
+
+
+class IronFilesApp(Adw.Application):
+    def __init__(self, initial_dir: str = "") -> None:
+        super().__init__(application_id="org.moughit.ironfiles")
+        self.initial_dir = self._resolve_initial(initial_dir)
+        self.pal = palette_from_profile(load_profile_dict())
+        self.css_provider: Gtk.CssProvider | None = None
+        self._profile_sig: tuple[int, int, str] = self._read_profile_sig()
+
+        self.win: Adw.ApplicationWindow | None = None
+        self.toast_overlay: Adw.ToastOverlay | None = None
+        self.thumb_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self.load_gen = 0
+
+        # Tabs: list of {path: str, history: list[str], hist_idx: int}
+        self.tabs: list[dict[str, Any]] = []
+        self.active_tab = 0
+        self.view_mode = "grid"  # "grid" | "list"
+        self.sort_by = "name"  # "name" | "mtime" | "size" | "type"
+        self.sort_desc = False
+        self.show_hidden = False
+        self.doc_search_mode = False
+        self.filter_text = ""
+        self.bookmarks: list[str] = load_bookmarks()
+        self.clipboard_paths: list[str] = []
+        self.clipboard_cut = False
+        self.current_entries: list[dict[str, Any]] = []
+        self.displayed_entries: list[dict[str, Any]] = []
+        self._thumb_targets: dict[str, Gtk.Picture] = {}
+        self._search_timer = 0
+        self._op_active = False
+
+        # UI refs
+        self.sidebar_places_box: Gtk.Box | None = None
+        self.sidebar_bm_box: Gtk.Box | None = None
+        self.sidebar_dev_box: Gtk.Box | None = None
+        self.nav_buttons: dict[str, Gtk.Button] = {}
+        self.back_btn: Gtk.Button | None = None
+        self.fwd_btn: Gtk.Button | None = None
+        self.up_btn: Gtk.Button | None = None
+        self.crumb_stack: Gtk.Stack | None = None
+        self.crumb_box: Gtk.Box | None = None
+        self.path_entry: Gtk.Entry | None = None
+        self.star_btn: Gtk.Button | None = None
+        self.search_revealer: Gtk.Revealer | None = None
+        self.search_entry: Gtk.SearchEntry | None = None
+        self.docs_chip: Gtk.Button | None = None
+        self.view_toggle: ViewGlideToggle | None = None
+        self.tab_strip: Gtk.Box | None = None
+        self.content_stack: Gtk.Stack | None = None
+        self.grid_box: Gtk.FlowBox | None = None
+        self.list_box: Gtk.ListBox | None = None
+        self.doc_results_box: Gtk.Box | None = None
+        self.status_lbl: Gtk.Label | None = None
+        self.op_box: Gtk.Box | None = None
+        self.op_bar: Gtk.ProgressBar | None = None
+        self.op_lbl: Gtk.Label | None = None
+        self.trash_actions_box: Gtk.Box | None = None
+        self.empty_trash_btn: HoldConfirmButton | None = None
+        self._active_popover: Gtk.Popover | None = None
+
+    @staticmethod
+    def _resolve_initial(raw: str) -> str:
+        if raw:
+            p = Path(raw).expanduser()
+            if p.exists() and p.is_dir():
+                return str(p.resolve())
+            if raw == "trash://":
+                return "trash://"
+        return str(HOME)
+
+    @staticmethod
+    def _read_profile_sig() -> tuple[int, int, str]:
+        try:
+            if ACTIVE_PROFILE_FILE.is_file():
+                st = ACTIVE_PROFILE_FILE.stat()
+                return (st.st_mtime_ns, st.st_size, ACTIVE_PROFILE_FILE.read_text(encoding="utf-8").strip())
+        except Exception:
+            pass
+        return (0, 0, "")
+
+    def _reload_theme(self, pid: str | None = None) -> None:
+        self.pal = palette_from_profile(load_profile_dict(pid))
+        sm = Adw.StyleManager.get_default()
+        sm.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT if self.pal["is_light"] else Adw.ColorScheme.FORCE_DARK)
+        if not self.css_provider:
+            self.css_provider = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), self.css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        self.css_provider.load_from_string(make_files_css(self.pal))
+        if self.view_toggle:
+            self.view_toggle.set_palette(self.pal)
+        if self.empty_trash_btn:
+            self.empty_trash_btn.set_palette(self.pal)
+        if self.win:
+            self.win.queue_draw()
+        if self.grid_box:
+            self.grid_box.queue_draw()
+        if self.list_box:
+            self.list_box.queue_draw()
+        if self.content_stack:
+            self.content_stack.queue_draw()
+
+    def _check_profile_change(self) -> bool:
+        if not self.win or not self.win.get_visible():
+            return True
+        sig = self._read_profile_sig()
+        if sig != self._profile_sig and sig[2]:
+            self._profile_sig = sig
+            self._reload_theme(sig[2])
+        return True
+
+    def _toast(self, msg: str, undo_label: str = "", undo_cb: Callable[[], None] | None = None) -> None:
+        if not self.toast_overlay:
+            return
+        t = Adw.Toast.new(msg)
+        t.set_timeout(5 if undo_cb else 3)
+        if undo_cb and undo_label:
+            t.set_button_label(undo_label)
+            t.connect("button-clicked", lambda _t: undo_cb())
+        self.toast_overlay.add_toast(t)
+
+    def cur_tab(self) -> dict[str, Any]:
+        return self.tabs[self.active_tab]
+
+    def cur_path(self) -> str:
+        return str(self.cur_tab()["path"])
+
+    def is_trash(self) -> bool:
+        return self.cur_path() == "trash://"
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        GLib.set_prgname("iron-files")
+        GLib.set_application_name("Iron Files")
+        Gtk.Window.set_default_icon_name("system-file-manager")
+        self._reload_theme()
+
+    def do_activate(self) -> None:
+        if self.win:
+            self.win.present()
+            return
+
+        self.win = Adw.ApplicationWindow(application=self, title="Iron Files")
+        self.win.set_default_size(1160, 760)
+        self.win.set_size_request(820, 520)
+
+        self.toast_overlay = Adw.ToastOverlay()
+        self.win.set_content(self.toast_overlay)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.toast_overlay.set_child(outer)
+
+        # Header Bar
+        outer.append(self._build_header())
+
+        # Optional Tab Strip (shown when 2+ tabs)
+        self.tab_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.tab_strip.add_css_class("if-tab-strip")
+        self.tab_strip.set_visible(False)
+        outer.append(self.tab_strip)
+
+        # Expandable Search Bar (Search Expand micro-interaction)
+        self.search_revealer = Gtk.Revealer()
+        self.search_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.search_revealer.set_transition_duration(180)
+        s_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin_top=8, margin_bottom=4, margin_start=14, margin_end=14)
+        s_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, hexpand=True)
+        s_pill.add_css_class("if-search-bar")
+        s_icon = Gtk.Image.new_from_icon_name("system-search-symbolic")
+        s_pill.append(s_icon)
+        self.search_entry = Gtk.SearchEntry(placeholder_text="Filter current folder…", hexpand=True)
+        self.search_entry.add_css_class("if-search-entry")
+        self.search_entry.connect("search-changed", self._on_search_changed)
+        self.search_entry.connect("stop-search", lambda _e: self._toggle_search(False))
+        s_pill.append(self.search_entry)
+
+        self.docs_chip = Gtk.Button(label="Docs")
+        self.docs_chip.set_tooltip_text("Search inside documents via spotlight-doc-search")
+        self.docs_chip.add_css_class("if-chip")
+        self.docs_chip.connect("clicked", self._on_toggle_doc_search)
+        s_pill.append(self.docs_chip)
+        s_wrap.append(s_pill)
+
+        s_close = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Close search")
+        s_close.add_css_class("if-pill-btn")
+        s_close.connect("clicked", lambda _b: self._toggle_search(False))
+        s_wrap.append(s_close)
+        self.search_revealer.set_child(s_wrap)
+        outer.append(self.search_revealer)
+
+        # Body: Sidebar + Content Stack
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, vexpand=True)
+        outer.append(body)
+
+        body.append(self._build_sidebar())
+
+        right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
+        body.append(right_col)
+
+        # Content Stack: skeleton / grid / list / docs / empty
+        self.content_stack = Gtk.Stack(hexpand=True, vexpand=True)
+        self.content_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.content_stack.set_transition_duration(150)
+
+        self.content_stack.add_named(self._build_skeleton_view(), "skeleton")
+        self.content_stack.add_named(self._build_grid_view(), "grid")
+        self.content_stack.add_named(self._build_list_view(), "list")
+        self.content_stack.add_named(self._build_docs_view(), "docs")
+        self.content_stack.add_named(self._build_empty_view(), "empty")
+        right_col.append(self.content_stack)
+
+        # Bottom Status Bar
+        right_col.append(self._build_status_bar())
+
+        # Keyboard shortcuts
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.win.add_controller(key_ctrl)
+
+        # Volume monitor live updates
+        vm = Gio.VolumeMonitor.get()
+        vm.connect("mount-added", lambda *_: self._refresh_devices())
+        vm.connect("mount-removed", lambda *_: self._refresh_devices())
+
+        # Open initial tab
+        self.tabs.append({"path": self.initial_dir, "history": [self.initial_dir], "hist_idx": 0})
+        self._refresh_sidebar()
+        self._load_directory(self.initial_dir, push_history=False)
+
+        GLib.timeout_add(1500, self._check_profile_change)
+        self.win.connect("close-request", self._on_close)
+        self.win.present()
+
+    def _on_close(self, _w: Gtk.Window) -> bool:
+        self.thumb_pool.shutdown(wait=False, cancel_futures=True)
+        return False
+
+    # ===== UI BUILDERS =====
+    def _build_header(self) -> Adw.HeaderBar:
+        hb = Adw.HeaderBar()
+
+        nav_box = Gtk.Box(spacing=4)
+        self.back_btn = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back (Alt+Left)")
+        self.back_btn.add_css_class("if-pill-btn")
+        self.back_btn.connect("clicked", lambda _b: self._go_back())
+        self.fwd_btn = Gtk.Button(icon_name="go-next-symbolic", tooltip_text="Forward (Alt+Right)")
+        self.fwd_btn.add_css_class("if-pill-btn")
+        self.fwd_btn.connect("clicked", lambda _b: self._go_forward())
+        self.up_btn = Gtk.Button(icon_name="go-up-symbolic", tooltip_text="Parent Folder (Alt+Up)")
+        self.up_btn.add_css_class("if-pill-btn")
+        self.up_btn.connect("clicked", lambda _b: self._go_up())
+        for b in (self.back_btn, self.fwd_btn, self.up_btn):
+            nav_box.append(b)
+        hb.pack_start(nav_box)
+
+        # Center Breadcrumb + Editable Path + Star Favorite
+        center_box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER, hexpand=True)
+        self.crumb_stack = Gtk.Stack(valign=Gtk.Align.CENTER)
+        self.crumb_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.crumb_stack.set_transition_duration(130)
+
+        crumb_bar = Gtk.Box(spacing=2, valign=Gtk.Align.CENTER)
+        crumb_bar.add_css_class("if-crumb-bar")
+        self.crumb_box = Gtk.Box(spacing=1, valign=Gtk.Align.CENTER)
+        crumb_bar.append(self.crumb_box)
+        edit_btn = Gtk.Button(icon_name="document-edit-symbolic", tooltip_text="Edit path (Ctrl+L)")
+        edit_btn.add_css_class("if-crumb-seg")
+        edit_btn.connect("clicked", lambda _b: self._enter_path_edit())
+        crumb_bar.append(edit_btn)
+        self.crumb_stack.add_named(crumb_bar, "crumbs")
+
+        self.path_entry = Gtk.Entry(width_chars=42)
+        self.path_entry.add_css_class("if-search-bar")
+        self.path_entry.connect("activate", self._on_path_entry_activate)
+        ek = Gtk.EventControllerKey()
+        ek.connect("key-pressed", self._on_path_entry_key)
+        self.path_entry.add_controller(ek)
+        self.crumb_stack.add_named(self.path_entry, "edit")
+        center_box.append(self.crumb_stack)
+
+        self.star_btn = Gtk.Button(icon_name="non-starred-symbolic", tooltip_text="Pin folder to Bookmarks")
+        self.star_btn.add_css_class("if-pill-btn")
+        self.star_btn.connect("clicked", lambda _b: self._toggle_bookmark())
+        center_box.append(self.star_btn)
+        hb.set_title_widget(center_box)
+
+        # Right tools: Search, ViewGlideToggle, Sort, Menu
+        right_box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+
+        search_btn = Gtk.Button(icon_name="system-search-symbolic", tooltip_text="Search (Ctrl+F)")
+        search_btn.add_css_class("if-pill-btn")
+        search_btn.connect("clicked", lambda _b: self._toggle_search())
+        right_box.append(search_btn)
+
+        self.view_toggle = ViewGlideToggle(self.pal, self._set_view_mode)
+        self.view_toggle.set_tooltip_text("Toggle Grid / List view")
+        right_box.append(self.view_toggle)
+
+        sort_btn = Gtk.MenuButton(icon_name="view-sort-ascending-symbolic", tooltip_text="Sort items")
+        sort_btn.add_css_class("if-pill-btn")
+        sort_btn.set_popover(self._build_sort_popover(sort_btn))
+        right_box.append(sort_btn)
+
+        menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Folder actions")
+        menu_btn.add_css_class("if-pill-btn")
+        menu_btn.set_popover(self._build_main_menu_popover(menu_btn))
+        right_box.append(menu_btn)
+
+        hb.pack_end(right_box)
+        return hb
+
+    def _build_sort_popover(self, parent_btn: Gtk.MenuButton) -> Gtk.Popover:
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        for key, label in (("name", "Name"), ("mtime", "Modified"), ("size", "Size"), ("type", "Type")):
+            b = self._menu_item(label, "view-sort-ascending-symbolic", lambda k=key, p=pop: (p.popdown(), self._set_sort(k)))
+            box.append(b)
+        box.append(Gtk.Separator(margin_top=4, margin_bottom=4))
+        box.append(self._menu_item("Reverse Order", "view-refresh-symbolic", lambda p=pop: (p.popdown(), self._toggle_sort_desc())))
+        pop.set_child(box)
+        return pop
+
+    def _build_main_menu_popover(self, parent_btn: Gtk.MenuButton) -> Gtk.Popover:
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.append(self._menu_item("New Folder", "folder-new-symbolic", lambda p=pop: (p.popdown(), self._prompt_new_folder())))
+        box.append(self._menu_item("New Tab", "tab-new-symbolic", lambda p=pop: (p.popdown(), self._new_tab(self.cur_path() if not self.is_trash() else str(HOME)))))
+        box.append(self._menu_item("Show / Hide Hidden Files", "view-reveal-symbolic", lambda p=pop: (p.popdown(), self._toggle_hidden())))
+        box.append(Gtk.Separator(margin_top=4, margin_bottom=4))
+        box.append(self._menu_item("Open Terminal Here", "utilities-terminal-symbolic", lambda p=pop: (p.popdown(), self._open_terminal())))
+        box.append(self._menu_item("Open in Dolphin", "system-file-manager-symbolic", lambda p=pop: (p.popdown(), self._open_in_dolphin(self.cur_path()))))
+        pop.set_child(box)
+        return pop
+
+    def _menu_item(self, label: str, icon_name: str, cb: Callable[[], None], danger: bool = False) -> Gtk.Button:
+        btn = Gtk.Button()
+        btn.add_css_class("if-menu-btn")
+        if danger:
+            btn.add_css_class("if-menu-danger")
+        row = Gtk.Box(spacing=10, valign=Gtk.Align.CENTER)
+        row.append(Gtk.Image.new_from_icon_name(icon_name))
+        lbl = Gtk.Label(label=label, xalign=0, hexpand=True)
+        row.append(lbl)
+        btn.set_child(row)
+        btn.connect("clicked", lambda _b: cb())
+        return btn
+
+    def _build_sidebar(self) -> Gtk.Widget:
+        sc = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        sc.set_size_request(238, -1)
+        sc.add_css_class("if-sidebar")
+
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        pl_lbl = Gtk.Label(label="PLACES", xalign=0)
+        pl_lbl.add_css_class("if-section-lbl")
+        wrap.append(pl_lbl)
+        self.sidebar_places_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        wrap.append(self.sidebar_places_box)
+
+        bm_lbl = Gtk.Label(label="BOOKMARKS", xalign=0, margin_top=8)
+        bm_lbl.add_css_class("if-section-lbl")
+        wrap.append(bm_lbl)
+        self.sidebar_bm_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        wrap.append(self.sidebar_bm_box)
+
+        dv_lbl = Gtk.Label(label="DEVICES", xalign=0, margin_top=8)
+        dv_lbl.add_css_class("if-section-lbl")
+        wrap.append(dv_lbl)
+        self.sidebar_dev_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        wrap.append(self.sidebar_dev_box)
+
+        sc.set_child(wrap)
+        return sc
+
+    def _build_skeleton_view(self) -> Gtk.Widget:
+        fb = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=12, row_spacing=12, margin_top=18, margin_start=18, margin_end=18)
+        fb.set_max_children_per_line(8)
+        fb.set_min_children_per_line(3)
+        for _ in range(12):
+            c = Gtk.Box()
+            c.set_size_request(118, 122)
+            c.add_css_class("if-skel")
+            fb.append(c)
+        return fb
+
+    def _build_grid_view(self) -> Gtk.Widget:
+        sc = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, hexpand=True)
+        self.grid_box = Gtk.FlowBox(
+            selection_mode=Gtk.SelectionMode.MULTIPLE,
+            column_spacing=8,
+            row_spacing=8,
+            homogeneous=True,
+            activate_on_single_click=False,
+            valign=Gtk.Align.START,
+            margin_top=14,
+            margin_bottom=18,
+            margin_start=14,
+            margin_end=14,
+        )
+        self.grid_box.set_max_children_per_line(12)
+        self.grid_box.set_min_children_per_line(2)
+        self.grid_box.connect("child-activated", self._on_grid_activate)
+        self.grid_box.connect("selected-children-changed", lambda _fb: self._update_status())
+
+        bg_click = Gtk.GestureClick(button=3)
+        bg_click.connect("pressed", self._on_bg_right_click)
+        self.grid_box.add_controller(bg_click)
+
+        sc.set_child(self.grid_box)
+        return sc
+
+    def _build_list_view(self) -> Gtk.Widget:
+        sc = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC, vexpand=True, hexpand=True)
+        self.list_box = Gtk.ListBox(
+            selection_mode=Gtk.SelectionMode.MULTIPLE,
+            margin_top=10,
+            margin_bottom=16,
+            margin_start=14,
+            margin_end=14,
+        )
+        self.list_box.set_activate_on_single_click(False)
+        self.list_box.connect("row-activated", self._on_list_activate)
+        self.list_box.connect("selected-rows-changed", lambda _lb: self._update_status())
+
+        bg_click = Gtk.GestureClick(button=3)
+        bg_click.connect("pressed", self._on_bg_right_click)
+        self.list_box.add_controller(bg_click)
+
+        sc.set_child(self.list_box)
+        return sc
+
+    def _build_docs_view(self) -> Gtk.Widget:
+        sc = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, hexpand=True)
+        self.doc_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=14, margin_bottom=16, margin_start=18, margin_end=18)
+        sc.set_child(self.doc_results_box)
+        return sc
+
+    def _build_empty_view(self) -> Gtk.Widget:
+        st = Adw.StatusPage(icon_name="folder-open-symbolic", title="Folder is empty", description="Drop files or use New Folder to get started.")
+        return st
+
+    def _build_status_bar(self) -> Gtk.Box:
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        bar.add_css_class("if-status-bar")
+
+        self.status_lbl = Gtk.Label(label="Ready", xalign=0)
+        self.status_lbl.add_css_class("if-status-pill")
+        bar.append(self.status_lbl)
+
+        # Inline Copy/Move button-to-progress pill
+        self.op_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        self.op_box.add_css_class("if-status-pill")
+        self.op_box.set_visible(False)
+        self.op_bar = Gtk.ProgressBar()
+        self.op_bar.add_css_class("if-prog")
+        self.op_bar.set_size_request(96, -1)
+        self.op_bar.set_valign(Gtk.Align.CENTER)
+        self.op_lbl = Gtk.Label(label="Working…")
+        self.op_box.append(self.op_bar)
+        self.op_box.append(self.op_lbl)
+        bar.append(self.op_box)
+
+        spacer = Gtk.Box(hexpand=True)
+        bar.append(spacer)
+
+        # Trash controls (shown only in Trash view)
+        self.trash_actions_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        self.trash_actions_box.set_visible(False)
+        restore_btn = Gtk.Button(label="Restore Selected")
+        restore_btn.add_css_class("if-pill-btn")
+        restore_btn.connect("clicked", lambda _b: self._restore_selected_trash())
+        self.trash_actions_box.append(restore_btn)
+        self.empty_trash_btn = HoldConfirmButton("Hold to Empty Trash", self.pal, self._empty_trash_now)
+        self.trash_actions_box.append(self.empty_trash_btn)
+        bar.append(self.trash_actions_box)
+
+        return bar
+
+    # ===== SIDEBAR =====
+    def _clear_box(self, box: Gtk.Box | None) -> None:
+        if not box:
+            return
+        ch = box.get_first_child()
+        while ch is not None:
+            nxt = ch.get_next_sibling()
+            box.remove(ch)
+            ch = nxt
+
+    def _refresh_sidebar(self) -> None:
+        self._clear_box(self.sidebar_places_box)
+        self.nav_buttons.clear()
+        cur = self.cur_path() if self.tabs else self.initial_dir
+        if self.sidebar_places_box:
+            for lbl, p, icon_name, _bgc, _fgc in PLACES_DEF:
+                if p != "trash://" and not Path(p).exists():
+                    continue
+                btn = Gtk.Button()
+                btn.add_css_class("if-nav-btn-active" if cur == p else "if-nav-btn")
+                row = Gtk.Box(spacing=10, valign=Gtk.Align.CENTER)
+                badge = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+                badge.add_css_class("if-badge")
+                badge.add_css_class(f"if-badge-{lbl.lower()}")
+                badge.append(Gtk.Image.new_from_icon_name(icon_name))
+                row.append(badge)
+                row.append(Gtk.Label(label=lbl, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+                btn.set_child(row)
+                btn.connect("clicked", lambda _b, target=p: self._navigate(target))
+                self.sidebar_places_box.append(btn)
+                self.nav_buttons[p] = btn
+
+        self._refresh_bookmarks_ui()
+        self._refresh_devices()
+
+    def _refresh_bookmarks_ui(self) -> None:
+        self._clear_box(self.sidebar_bm_box)
+        if not self.sidebar_bm_box:
+            return
+        cur = self.cur_path() if self.tabs else self.initial_dir
+        if not self.bookmarks:
+            hint = Gtk.Label(label="Star folders to pin", xalign=0, margin_start=10)
+            hint.add_css_class("if-muted")
+            self.sidebar_bm_box.append(hint)
+            return
+        for bp in self.bookmarks:
+            row_wrap = Gtk.Box(spacing=4)
+            btn = Gtk.Button(hexpand=True)
+            btn.add_css_class("if-nav-btn-active" if cur == bp else "if-nav-btn")
+            row = Gtk.Box(spacing=10, valign=Gtk.Align.CENTER)
+            badge = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            badge.add_css_class("if-badge")
+            badge.add_css_class("if-badge-bm")
+            badge.append(Gtk.Image.new_from_icon_name("starred-symbolic"))
+            row.append(badge)
+            row.append(Gtk.Label(label=Path(bp).name or bp, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+            btn.set_child(row)
+            btn.connect("clicked", lambda _b, target=bp: self._navigate(target))
+            rm = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Remove bookmark")
+            rm.add_css_class("if-pill-btn")
+            rm.connect("clicked", lambda _b, target=bp: self._remove_bookmark(target))
+            row_wrap.append(btn)
+            row_wrap.append(rm)
+            self.sidebar_bm_box.append(row_wrap)
+
+    def _refresh_devices(self) -> None:
+        self._clear_box(self.sidebar_dev_box)
+        if not self.sidebar_dev_box:
+            return
+        cur = self.cur_path() if self.tabs else self.initial_dir
+        for name, mp in detect_devices():
+            btn = Gtk.Button()
+            btn.add_css_class("if-nav-btn-active" if cur == mp else "if-nav-btn")
+            row = Gtk.Box(spacing=10, valign=Gtk.Align.CENTER)
+            badge = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            badge.add_css_class("if-badge")
+            badge.add_css_class("if-badge-dev")
+            badge.append(Gtk.Image.new_from_icon_name("drive-harddisk-symbolic"))
+            row.append(badge)
+            row.append(Gtk.Label(label=name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+            btn.set_child(row)
+            btn.connect("clicked", lambda _b, target=mp: self._navigate(target))
+            self.sidebar_dev_box.append(btn)
+
+    def _toggle_bookmark(self) -> None:
+        p = self.cur_path()
+        if p == "trash://":
+            return
+        if p in self.bookmarks:
+            self.bookmarks.remove(p)
+            self._toast("Removed from Bookmarks")
+        else:
+            self.bookmarks.append(p)
+            self._toast(f"Pinned {Path(p).name or p}")
+        save_bookmarks(self.bookmarks)
+        self._update_star_btn()
+        self._refresh_bookmarks_ui()
+
+    def _remove_bookmark(self, p: str) -> None:
+        if p in self.bookmarks:
+            self.bookmarks.remove(p)
+            save_bookmarks(self.bookmarks)
+            self._update_star_btn()
+            self._refresh_bookmarks_ui()
+
+    def _update_star_btn(self) -> None:
+        if not self.star_btn:
+            return
+        p = self.cur_path()
+        pinned = p in self.bookmarks
+        self.star_btn.set_sensitive(p != "trash://")
+        self.star_btn.set_icon_name("starred-symbolic" if pinned else "non-starred-symbolic")
+        self.star_btn.remove_css_class("if-star-on")
+        if pinned:
+            self.star_btn.add_css_class("if-star-on")
+
+    # ===== TABS & NAVIGATION =====
+    def _rebuild_tabs(self) -> None:
+        if not self.tab_strip:
+            return
+        self._clear_box(self.tab_strip)
+        self.tab_strip.set_visible(len(self.tabs) > 1)
+        if len(self.tabs) <= 1:
+            return
+        for idx, tb in enumerate(self.tabs):
+            pill = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER)
+            pill.add_css_class("if-tab-pill-active" if idx == self.active_tab else "if-tab-pill")
+            tp = tb["path"]
+            title = "Trash" if tp == "trash://" else (Path(tp).name or "/")
+            b = Gtk.Button(label=title)
+            b.add_css_class("flat")
+            b.connect("clicked", lambda _b, i=idx: self._switch_tab(i))
+            pill.append(b)
+            cb = Gtk.Button(icon_name="window-close-symbolic")
+            cb.add_css_class("flat")
+            cb.connect("clicked", lambda _b, i=idx: self._close_tab(i))
+            pill.append(cb)
+            self.tab_strip.append(pill)
+        nb = Gtk.Button(icon_name="tab-new-symbolic", tooltip_text="New Tab (Ctrl+T)")
+        nb.add_css_class("if-pill-btn")
+        nb.connect("clicked", lambda _b: self._new_tab(self.cur_path() if not self.is_trash() else str(HOME)))
+        self.tab_strip.append(nb)
+
+    def _new_tab(self, path: str) -> None:
+        self.tabs.append({"path": path, "history": [path], "hist_idx": 0})
+        self.active_tab = len(self.tabs) - 1
+        self._rebuild_tabs()
+        self._load_directory(path, push_history=False)
+
+    def _switch_tab(self, idx: int) -> None:
+        if 0 <= idx < len(self.tabs):
+            self.active_tab = idx
+            self._rebuild_tabs()
+            self._load_directory(self.cur_path(), push_history=False)
+
+    def _close_tab(self, idx: int) -> None:
+        if len(self.tabs) <= 1:
+            return
+        self.tabs.pop(idx)
+        self.active_tab = min(self.active_tab, len(self.tabs) - 1)
+        self._rebuild_tabs()
+        self._load_directory(self.cur_path(), push_history=False)
+
+    def _navigate(self, path: str) -> None:
+        if path != "trash://":
+            p = Path(path).expanduser()
+            if not p.is_dir():
+                self._toast(f"Folder not found: {p.name}")
+                return
+            path = str(p.resolve())
+        self._load_directory(path, push_history=True)
+
+    def _go_back(self) -> None:
+        tb = self.cur_tab()
+        if tb["hist_idx"] > 0:
+            tb["hist_idx"] -= 1
+            self._load_directory(tb["history"][tb["hist_idx"]], push_history=False)
+
+    def _go_forward(self) -> None:
+        tb = self.cur_tab()
+        if tb["hist_idx"] < len(tb["history"]) - 1:
+            tb["hist_idx"] += 1
+            self._load_directory(tb["history"][tb["hist_idx"]], push_history=False)
+
+    def _go_up(self) -> None:
+        if self.is_trash():
+            return
+        cur = Path(self.cur_path())
+        if cur.parent != cur:
+            self._navigate(str(cur.parent))
+
+    def _rebuild_breadcrumbs(self) -> None:
+        self._clear_box(self.crumb_box)
+        if not self.crumb_box:
+            return
+        if self.crumb_stack:
+            self.crumb_stack.set_visible_child_name("crumbs")
+        cur = self.cur_path()
+        if cur == "trash://":
+            b = Gtk.Button(label="Trash")
+            b.add_css_class("if-crumb-seg")
+            self.crumb_box.append(b)
+            return
+        p = Path(cur)
+        parts: list[tuple[str, str]] = []
+        home_str = str(HOME)
+        if cur.startswith(home_str):
+            parts.append(("Home", home_str))
+            rel = p.relative_to(HOME)
+            acc = HOME
+            for seg in rel.parts:
+                acc = acc / seg
+                parts.append((seg, str(acc)))
+        else:
+            parts.append(("/", "/"))
+            acc = Path("/")
+            for seg in p.parts[1:]:
+                acc = acc / seg
+                parts.append((seg, str(acc)))
+        for i, (lbl, target) in enumerate(parts):
+            if i > 0:
+                sep = Gtk.Label(label="›")
+                sep.add_css_class("if-crumb-sep")
+                self.crumb_box.append(sep)
+            b = Gtk.Button(label=lbl)
+            b.add_css_class("if-crumb-seg")
+            b.connect("clicked", lambda _b, t=target: self._navigate(t))
+            self.crumb_box.append(b)
+
+    def _enter_path_edit(self) -> None:
+        if self.crumb_stack and self.path_entry:
+            self.path_entry.set_text(self.cur_path())
+            self.crumb_stack.set_visible_child_name("edit")
+            self.path_entry.grab_focus()
+            self.path_entry.select_region(0, -1)
+
+    def _on_path_entry_activate(self, entry: Gtk.Entry) -> None:
+        txt = entry.get_text().strip()
+        if txt:
+            self._navigate(txt)
+        elif self.crumb_stack:
+            self.crumb_stack.set_visible_child_name("crumbs")
+
+    def _on_path_entry_key(self, _ctrl: Gtk.EventControllerKey, keyval: int, _kc: int, _state: Gdk.ModifierType) -> bool:
+        if keyval == Gdk.KEY_Escape and self.crumb_stack:
+            self.crumb_stack.set_visible_child_name("crumbs")
+            return True
+        return False
+
+    # ===== DIRECTORY LOADING & ASYNC THUMBNAILS =====
+    def _load_directory(self, path: str, push_history: bool = True) -> None:
+        tb = self.cur_tab()
+        tb["path"] = path
+        if push_history:
+            idx = tb["hist_idx"]
+            tb["history"] = tb["history"][: idx + 1]
+            if not tb["history"] or tb["history"][-1] != path:
+                tb["history"].append(path)
+                tb["hist_idx"] = len(tb["history"]) - 1
+
+        if self.back_btn:
+            self.back_btn.set_sensitive(tb["hist_idx"] > 0)
+        if self.fwd_btn:
+            self.fwd_btn.set_sensitive(tb["hist_idx"] < len(tb["history"]) - 1)
+        if self.up_btn:
+            self.up_btn.set_sensitive(path != "/" and path != "trash://")
+        if self.trash_actions_box:
+            self.trash_actions_box.set_visible(path == "trash://")
+        if self.win:
+            title = "Trash" if path == "trash://" else (Path(path).name or "/")
+            self.win.set_title(f"{title} — Iron Files")
+
+        self._rebuild_breadcrumbs()
+        self._update_star_btn()
+        self._refresh_sidebar()
+        self._rebuild_tabs()
+
+        self.load_gen += 1
+        gen = self.load_gen
+        self._thumb_targets.clear()
+        if self.content_stack:
+            self.content_stack.set_visible_child_name("skeleton")
+
+        show_hid = self.show_hidden
+
+        def worker() -> None:
+            entries: list[dict[str, Any]] = []
+            err = ""
+            try:
+                if path == "trash://":
+                    entries = list_trash_entries()
+                else:
+                    p = Path(path)
+                    with os.scandir(p) as it:
+                        for de in it:
+                            if not show_hid and de.name.startswith("."):
+                                continue
+                            try:
+                                st = de.stat(follow_symlinks=False)
+                                is_dir = de.is_dir(follow_symlinks=True)
+                                ep = Path(de.path)
+                                entries.append({
+                                    "name": de.name,
+                                    "path": ep,
+                                    "is_dir": is_dir,
+                                    "size": 0 if is_dir else st.st_size,
+                                    "mtime": st.st_mtime,
+                                    "ext": ep.suffix.lower(),
+                                })
+                            except OSError:
+                                continue
+            except Exception as exc:
+                err = str(exc)
+            GLib.idle_add(self._on_dir_loaded, gen, entries, err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_dir_loaded(self, gen: int, entries: list[dict[str, Any]], err: str) -> bool:
+        if gen != self.load_gen:
+            return False
+        if err:
+            self._toast(f"Cannot open folder: {err}")
+        self.current_entries = entries
+        if self.doc_search_mode and self.filter_text:
+            self._run_doc_search(self.filter_text)
+        else:
+            self._render_entries()
+        return False
+
+    def _sort_entries(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self.sort_by == "mtime":
+            key_fn = lambda e: (not e["is_dir"], -e["mtime"] if not self.sort_desc else e["mtime"], e["name"].lower())
+            return sorted(items, key=key_fn)
+        if self.sort_by == "size":
+            key_fn = lambda e: (not e["is_dir"], e["size"], e["name"].lower())
+            return sorted(items, key=key_fn, reverse=self.sort_desc)
+        if self.sort_by == "type":
+            key_fn = lambda e: (not e["is_dir"], e["ext"], e["name"].lower())
+            return sorted(items, key=key_fn, reverse=self.sort_desc)
+        # Default: Name (folders first)
+        folders = sorted([e for e in items if e["is_dir"]], key=lambda e: e["name"].lower(), reverse=self.sort_desc)
+        files = sorted([e for e in items if not e["is_dir"]], key=lambda e: e["name"].lower(), reverse=self.sort_desc)
+        return folders + files
+
+    def _render_entries(self) -> None:
+        ft = self.filter_text.strip().lower()
+        filtered = [e for e in self.current_entries if not ft or ft in e["name"].lower()]
+        self.displayed_entries = self._sort_entries(filtered)
+        self._thumb_targets.clear()
+
+        if self.grid_box:
+            ch = self.grid_box.get_first_child()
+            while ch is not None:
+                nxt = ch.get_next_sibling()
+                self.grid_box.remove(ch)
+                ch = nxt
+        if self.list_box:
+            ch = self.list_box.get_first_child()
+            while ch is not None:
+                nxt = ch.get_next_sibling()
+                self.list_box.remove(ch)
+                ch = nxt
+
+        if not self.displayed_entries:
+            if self.content_stack:
+                self.content_stack.set_visible_child_name("empty")
+            self._update_status()
+            return
+
+        gen = self.load_gen
+        if self.view_mode == "grid" and self.grid_box:
+            for idx, entry in enumerate(self.displayed_entries):
+                card = self._make_grid_item(idx, entry, gen)
+                self.grid_box.append(card)
+            if self.content_stack:
+                self.content_stack.set_visible_child_name("grid")
+        elif self.list_box:
+            for idx, entry in enumerate(self.displayed_entries):
+                row = self._make_list_item(idx, entry, gen)
+                self.list_box.append(row)
+            if self.content_stack:
+                self.content_stack.set_visible_child_name("list")
+
+        self._update_status()
+
+    def _queue_thumbnail(self, entry: dict[str, Any], pic: Gtk.Picture, icon_fallback: Gtk.Image, gen: int) -> None:
+        ext = entry["ext"]
+        if entry["is_dir"] or (ext not in IMAGE_EXTS and ext not in VIDEO_EXTS):
+            return
+        src: Path = entry["path"]
+        mtime: float = entry["mtime"]
+
+        def run() -> None:
+            dst = generate_thumbnail(src, mtime)
+            if dst:
+                GLib.idle_add(self._apply_thumbnail, gen, dst, pic, icon_fallback)
+
+        self.thumb_pool.submit(run)
+
+    def _apply_thumbnail(self, gen: int, dst: Path, pic: Gtk.Picture, icon_fallback: Gtk.Image) -> bool:
+        if gen != self.load_gen:
+            return False
+        try:
+            tex = Gdk.Texture.new_from_filename(str(dst))
+            pic.set_paintable(tex)
+            pic.set_visible(True)
+            icon_fallback.set_visible(False)
+        except Exception:
+            pass
+        return False
+
+    def _attach_item_gestures(self, widget: Gtk.Widget, entry: dict[str, Any], idx: int) -> None:
+        rclick = Gtk.GestureClick(button=3)
+        rclick.connect("pressed", lambda _g, _n, x, y, w=widget, e=entry, i=idx: self._on_item_right_click(w, e, i, x, y))
+        widget.add_controller(rclick)
+
+        mclick = Gtk.GestureClick(button=2)
+        mclick.connect("pressed", lambda _g, _n, _x, _y, e=entry: self._new_tab(str(e["path"])) if e["is_dir"] and not self.is_trash() else None)
+        widget.add_controller(mclick)
+
+    def _make_grid_item(self, idx: int, entry: dict[str, Any], gen: int) -> Gtk.FlowBoxChild:
+        child = Gtk.FlowBoxChild()
+        child.set_size_request(116, 128)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, halign=Gtk.Align.CENTER, valign=Gtk.Align.START)
+        card.add_css_class("if-card")
+
+        media_wrap = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        media_wrap.set_size_request(64, 64)
+        ic = Gtk.Image.new_from_icon_name(icon_name_for_path(entry["path"], entry["is_dir"]))
+        ic.set_pixel_size(52)
+        media_wrap.append(ic)
+        pic = Gtk.Picture()
+        pic.set_size_request(62, 62)
+        pic.set_content_fit(Gtk.ContentFit.COVER)
+        pic.add_css_class("if-thumb-frame")
+        pic.set_visible(False)
+        media_wrap.append(pic)
+        card.append(media_wrap)
+
+        lbl = Gtk.Label(
+            label=entry["name"],
+            justify=Gtk.Justification.CENTER,
+            wrap=True,
+            wrap_mode=Pango.WrapMode.WORD_CHAR,
+            lines=2,
+            max_width_chars=14,
+            ellipsize=Pango.EllipsizeMode.MIDDLE,
+        )
+        card.append(lbl)
+        child.set_child(card)
+        self._attach_item_gestures(child, entry, idx)
+        self._queue_thumbnail(entry, pic, ic, gen)
+        return child
+
+    def _make_list_item(self, idx: int, entry: dict[str, Any], gen: int) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row.add_css_class("if-list-row")
+        hb = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+
+        media_wrap = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        media_wrap.set_size_request(30, 30)
+        ic = Gtk.Image.new_from_icon_name(icon_name_for_path(entry["path"], entry["is_dir"]))
+        ic.set_pixel_size(24)
+        media_wrap.append(ic)
+        pic = Gtk.Picture()
+        pic.set_size_request(28, 28)
+        pic.set_content_fit(Gtk.ContentFit.COVER)
+        pic.add_css_class("if-thumb-frame")
+        pic.set_visible(False)
+        media_wrap.append(pic)
+        hb.append(media_wrap)
+
+        nm = Gtk.Label(label=entry["name"], xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        hb.append(nm)
+
+        sz_lbl = Gtk.Label(label="Folder" if entry["is_dir"] else format_size(entry["size"]), width_chars=9, xalign=1)
+        sz_lbl.add_css_class("if-muted")
+        sz_lbl.add_css_class("if-tnum")
+        hb.append(sz_lbl)
+
+        dt_lbl = Gtk.Label(label=format_mtime(entry["mtime"]), width_chars=13, xalign=1)
+        dt_lbl.add_css_class("if-muted")
+        dt_lbl.add_css_class("if-tnum")
+        hb.append(dt_lbl)
+
+        row.set_child(hb)
+        self._attach_item_gestures(row, entry, idx)
+        self._queue_thumbnail(entry, pic, ic, gen)
+        return row
+
+    def _selected_entries(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if self.view_mode == "grid" and self.grid_box:
+            for ch in self.grid_box.get_selected_children():
+                i = ch.get_index()
+                if 0 <= i < len(self.displayed_entries):
+                    out.append(self.displayed_entries[i])
+        elif self.list_box:
+            for rw in self.list_box.get_selected_rows():
+                i = rw.get_index()
+                if 0 <= i < len(self.displayed_entries):
+                    out.append(self.displayed_entries[i])
+        return out
+
+    def _update_status(self) -> None:
+        if not self.status_lbl:
+            return
+        total = len(self.displayed_entries)
+        sel = len(self._selected_entries())
+        parts = [f"{total} item" + ("" if total == 1 else "s")]
+        if sel > 0:
+            parts.append(f"{sel} selected")
+        if not self.is_trash():
+            try:
+                usage = shutil.disk_usage(self.cur_path())
+                parts.append(f"{usage.free / (1024 ** 3):.1f} GB free")
+            except Exception:
+                pass
+        self.status_lbl.set_text("  ·  ".join(parts))
+
+    # ===== VIEW / SORT / SEARCH =====
+    def _set_view_mode(self, mode: str) -> None:
+        self.view_mode = mode
+        self._render_entries()
+
+    def _set_sort(self, key: str) -> None:
+        if self.sort_by == key:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_by = key
+            self.sort_desc = False
+        self._render_entries()
+
+    def _toggle_sort_desc(self) -> None:
+        self.sort_desc = not self.sort_desc
+        self._render_entries()
+
+    def _toggle_hidden(self) -> None:
+        self.show_hidden = not self.show_hidden
+        self._load_directory(self.cur_path(), push_history=False)
+
+    def _toggle_search(self, force: bool | None = None) -> None:
+        if not self.search_revealer or not self.search_entry:
+            return
+        show = (not self.search_revealer.get_reveal_child()) if force is None else force
+        self.search_revealer.set_reveal_child(show)
+        if show:
+            self.search_entry.grab_focus()
+        else:
+            self.filter_text = ""
+            self.search_entry.set_text("")
+            self.doc_search_mode = False
+            if self.docs_chip:
+                self.docs_chip.remove_css_class("if-chip-on")
+                self.docs_chip.add_css_class("if-chip")
+            self._render_entries()
+
+    def _on_toggle_doc_search(self, _b: Gtk.Button) -> None:
+        self.doc_search_mode = not self.doc_search_mode
+        if self.docs_chip:
+            self.docs_chip.remove_css_class("if-chip-on")
+            self.docs_chip.remove_css_class("if-chip")
+            self.docs_chip.add_css_class("if-chip-on" if self.doc_search_mode else "if-chip")
+        if self.doc_search_mode and self.filter_text.strip():
+            self._run_doc_search(self.filter_text.strip())
+        else:
+            self._render_entries()
+
+    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        self.filter_text = entry.get_text()
+        if self._search_timer:
+            GLib.source_remove(self._search_timer)
+            self._search_timer = 0
+        if self.doc_search_mode:
+            q = self.filter_text.strip()
+            if len(q) >= 2:
+                self._search_timer = GLib.timeout_add(260, lambda: (self._run_doc_search(q), False)[1])
+            else:
+                self._render_entries()
+        else:
+            self._render_entries()
+
+    def _run_doc_search(self, query: str) -> None:
+        self._search_timer = 0
+        if not DOC_SEARCH_BIN.is_file():
+            self._toast("spotlight-doc-search not found")
+            return
+        self._clear_box(self.doc_results_box)
+        if self.doc_results_box:
+            self.doc_results_box.append(Gtk.Label(label=f"Searching documents for “{query}”…", xalign=0))
+        if self.content_stack:
+            self.content_stack.set_visible_child_name("docs")
+
+        def worker() -> None:
+            results: list[dict[str, Any]] = []
+            try:
+                r = subprocess.run([str(DOC_SEARCH_BIN), query], capture_output=True, text=True, timeout=3.0)
+                if r.returncode == 0 and r.stdout.strip():
+                    results = json.loads(r.stdout.strip())
+            except Exception:
+                pass
+            GLib.idle_add(self._show_doc_results, query, results)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_doc_results(self, query: str, results: list[dict[str, Any]]) -> bool:
+        if not self.doc_search_mode or self.filter_text.strip() != query:
+            return False
+        self._clear_box(self.doc_results_box)
+        if not self.doc_results_box:
+            return False
+        if not results:
+            self.doc_results_box.append(Adw.StatusPage(icon_name="edit-find-symbolic", title="No document matches", description=f"Nothing found for “{query}”"))
+            return False
+        for item in results:
+            btn = Gtk.Button()
+            btn.add_css_class("if-menu-btn")
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            vb.append(Gtk.Label(label=str(item.get("title") or Path(str(item.get("path", ""))).name), xalign=0))
+            sub = Gtk.Label(label=str(item.get("snippet") or item.get("path") or ""), xalign=0, ellipsize=Pango.EllipsizeMode.END)
+            sub.add_css_class("if-muted")
+            vb.append(sub)
+            btn.set_child(vb)
+            pth = str(item.get("path") or "")
+            btn.connect("clicked", lambda _b, fp=pth: self._open_file(Path(fp)))
+            self.doc_results_box.append(btn)
+        return False
+
+    # ===== ACTIVATION & CONTEXT MENUS =====
+    def _on_grid_activate(self, _fb: Gtk.FlowBox, child: Gtk.FlowBoxChild) -> None:
+        i = child.get_index()
+        if 0 <= i < len(self.displayed_entries):
+            self._activate_entry(self.displayed_entries[i])
+
+    def _on_list_activate(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+        i = row.get_index()
+        if 0 <= i < len(self.displayed_entries):
+            self._activate_entry(self.displayed_entries[i])
+
+    def _activate_entry(self, entry: dict[str, Any]) -> None:
+        if self.is_trash():
+            self._show_properties(entry)
+            return
+        if entry["is_dir"]:
+            self._navigate(str(entry["path"]))
+        else:
+            self._open_file(entry["path"])
+
+    def _open_file(self, p: Path) -> None:
+        try:
+            subprocess.Popen(["xdg-open", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except Exception as exc:
+            self._toast(f"Failed to open: {exc}")
+
+    def _open_terminal(self) -> None:
+        cwd = str(HOME) if self.is_trash() else self.cur_path()
+        term = "alacritty" if shutil.which("alacritty") else "xdg-terminal-exec"
+        try:
+            subprocess.Popen([term, "--working-directory", cwd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except Exception as exc:
+            self._toast(f"Terminal error: {exc}")
+
+    def _open_in_dolphin(self, target: str) -> None:
+        if not shutil.which("dolphin"):
+            self._toast("Dolphin is not installed")
+            return
+        try:
+            subprocess.Popen(["dolphin", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except Exception as exc:
+            self._toast(f"Dolphin error: {exc}")
+
+    def _on_item_right_click(self, widget: Gtk.Widget, entry: dict[str, Any], idx: int, x: float, y: float) -> None:
+        sel = self._selected_entries()
+        if entry not in sel:
+            if self.view_mode == "grid" and self.grid_box:
+                self.grid_box.unselect_all()
+                ch = self.grid_box.get_child_at_index(idx)
+                if ch:
+                    self.grid_box.select_child(ch)
+            elif self.list_box:
+                self.list_box.unselect_all()
+                rw = self.list_box.get_row_at_index(idx)
+                if rw:
+                    self.list_box.select_row(rw)
+            sel = [entry]
+
+        pop = Gtk.Popover()
+        pop.set_has_arrow(False)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+
+        if self.is_trash():
+            box.append(self._menu_item("Restore", "edit-undo-symbolic", lambda p=pop: (p.popdown(), self._restore_selected_trash())))
+            box.append(self._menu_item("Delete Permanently", "edit-delete-symbolic", lambda p=pop, s=sel: (p.popdown(), self._confirm_perm_delete(s)), danger=True))
+        else:
+            box.append(self._menu_item("Open", "document-open-symbolic", lambda p=pop, e=entry: (p.popdown(), self._activate_entry(e))))
+            if entry["is_dir"]:
+                box.append(self._menu_item("Open in New Tab", "tab-new-symbolic", lambda p=pop, e=entry: (p.popdown(), self._new_tab(str(e["path"])))))
+            box.append(Gtk.Separator(margin_top=3, margin_bottom=3))
+            box.append(self._menu_item("Cut", "edit-cut-symbolic", lambda p=pop, s=sel: (p.popdown(), self._set_clipboard(s, cut=True))))
+            box.append(self._menu_item("Copy", "edit-copy-symbolic", lambda p=pop, s=sel: (p.popdown(), self._set_clipboard(s, cut=False))))
+            box.append(self._menu_item("Rename", "document-edit-symbolic", lambda p=pop, e=entry: (p.popdown(), self._prompt_rename(e))))
+            box.append(self._menu_item("Properties", "dialog-information-symbolic", lambda p=pop, e=entry: (p.popdown(), self._show_properties(e))))
+            box.append(Gtk.Separator(margin_top=3, margin_bottom=3))
+            box.append(self._menu_item("Open in Dolphin", "system-file-manager-symbolic", lambda p=pop, e=entry: (p.popdown(), self._open_in_dolphin(str(e["path"])))))
+            box.append(self._menu_item("Move to Trash", "user-trash-symbolic", lambda p=pop, s=sel: (p.popdown(), self._trash_entries(s)), danger=True))
+            box.append(self._menu_item("Delete Permanently", "edit-delete-symbolic", lambda p=pop, s=sel: (p.popdown(), self._confirm_perm_delete(s)), danger=True))
+
+        pop.set_child(box)
+        pop.set_parent(widget)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        pop.set_pointing_to(rect)
+        pop.connect("closed", lambda p: p.unparent())
+        pop.popup()
+
+    def _on_bg_right_click(self, _g: Gtk.GestureClick, _n: int, x: float, y: float) -> None:
+        host = self.grid_box if self.view_mode == "grid" else self.list_box
+        if not host:
+            return
+        if self.view_mode == "grid" and self.grid_box and self.grid_box.get_child_at_pos(int(x), int(y)):
+            return
+        if self.view_mode == "list" and self.list_box and self.list_box.get_row_at_y(int(y)):
+            return
+
+        pop = Gtk.Popover()
+        pop.set_has_arrow(False)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        if not self.is_trash():
+            box.append(self._menu_item("New Folder", "folder-new-symbolic", lambda p=pop: (p.popdown(), self._prompt_new_folder())))
+            box.append(self._menu_item("Paste", "edit-paste-symbolic", lambda p=pop: (p.popdown(), self._paste_clipboard())))
+            box.append(Gtk.Separator(margin_top=3, margin_bottom=3))
+        box.append(self._menu_item("Show / Hide Hidden Files", "view-reveal-symbolic", lambda p=pop: (p.popdown(), self._toggle_hidden())))
+        box.append(self._menu_item("Open Terminal Here", "utilities-terminal-symbolic", lambda p=pop: (p.popdown(), self._open_terminal())))
+        box.append(self._menu_item("Open in Dolphin", "system-file-manager-symbolic", lambda p=pop: (p.popdown(), self._open_in_dolphin(self.cur_path()))))
+        pop.set_child(box)
+        pop.set_parent(host)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        pop.set_pointing_to(rect)
+        pop.connect("closed", lambda p: p.unparent())
+        pop.popup()
+
+    # ===== FILE OPERATIONS =====
+    def _set_clipboard(self, entries: list[dict[str, Any]], cut: bool = False) -> None:
+        if not entries:
+            return
+        self.clipboard_paths = [str(e["path"]) for e in entries]
+        self.clipboard_cut = cut
+        uri_list = "\r\n".join(Path(p).as_uri() for p in self.clipboard_paths) + "\r\n"
+        disp = Gdk.Display.get_default()
+        if disp:
+            cb = disp.get_clipboard()
+            cp = Gdk.ContentProvider.new_for_bytes("text/uri-list", GLib.Bytes.new(uri_list.encode("utf-8")))
+            cb.set_content(cp)
+        verb = "Cut" if cut else "Copied"
+        self._toast(f"{verb} {len(entries)} item" + ("" if len(entries) == 1 else "s"))
+
+    def _paste_clipboard(self) -> None:
+        if self.is_trash():
+            return
+        dst_dir = Path(self.cur_path())
+        srcs = [Path(p) for p in self.clipboard_paths if Path(p).exists()]
+        if not srcs:
+            self._toast("Clipboard is empty")
+            return
+        cut = self.clipboard_cut
+        if cut:
+            self.clipboard_paths = []
+            self.clipboard_cut = False
+        self._set_op_progress(True, 0.05, f"{'Moving' if cut else 'Copying'} {len(srcs)} item(s)…")
+
+        def worker() -> None:
+            done_n = 0
+            err = ""
+            total = len(srcs)
+            for s in srcs:
+                try:
+                    target = unique_dest_path(dst_dir, s.name)
+                    if cut:
+                        shutil.move(str(s), str(target))
+                    elif s.is_dir():
+                        shutil.copytree(str(s), str(target), symlinks=True)
+                    else:
+                        shutil.copy2(str(s), str(target))
+                except Exception as exc:
+                    err = str(exc)
+                done_n += 1
+                GLib.idle_add(self._set_op_progress, True, done_n / total, f"{'Moving' if cut else 'Copying'} {done_n}/{total}")
+            GLib.idle_add(self._after_paste, cut, done_n, err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_op_progress(self, visible: bool, frac: float, text: str) -> bool:
+        if self.op_box and self.op_bar and self.op_lbl:
+            self.op_box.set_visible(visible)
+            self.op_bar.set_fraction(max(0.0, min(1.0, frac)))
+            self.op_lbl.set_text(text)
+        return False
+
+    def _after_paste(self, cut: bool, count: int, err: str) -> bool:
+        self._set_op_progress(False, 0.0, "")
+        self._load_directory(self.cur_path(), push_history=False)
+        if err:
+            self._toast(f"Error: {err[:70]}")
+        else:
+            self._toast(f"{'Moved' if cut else 'Copied'} {count} item(s)")
+        return False
+
+    def _prompt_new_folder(self) -> None:
+        if not self.win or self.is_trash():
+            return
+        dlg = Adw.Dialog(title="New Folder")
+        dlg.set_content_width(360)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
+        box.append(Gtk.Label(label="New Folder", xalign=0))
+        ent = Gtk.Entry(text="New Folder")
+        ent.select_region(0, -1)
+        box.append(ent)
+        btns = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.add_css_class("if-pill-btn")
+        cancel.connect("clicked", lambda _b: dlg.close())
+        create = Gtk.Button(label="Create")
+        create.add_css_class("if-nav-btn-active")
+
+        def do_create(*_a: Any) -> None:
+            nm = ent.get_text().strip()
+            if not nm or "/" in nm:
+                self._toast("Invalid folder name")
+                return
+            try:
+                (Path(self.cur_path()) / nm).mkdir(parents=False, exist_ok=False)
+                dlg.close()
+                self._load_directory(self.cur_path(), push_history=False)
+            except Exception as exc:
+                self._toast(f"Failed: {exc}")
+
+        create.connect("clicked", do_create)
+        ent.connect("activate", do_create)
+        btns.append(cancel)
+        btns.append(create)
+        box.append(btns)
+        dlg.set_child(box)
+        dlg.present(self.win)
+        ent.grab_focus()
+
+    def _prompt_rename(self, entry: dict[str, Any]) -> None:
+        if not self.win or self.is_trash():
+            return
+        p: Path = entry["path"]
+        dlg = Adw.Dialog(title="Rename")
+        dlg.set_content_width(380)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
+        box.append(Gtk.Label(label=f"Rename “{p.name}”", xalign=0, ellipsize=Pango.EllipsizeMode.END))
+        ent = Gtk.Entry(text=p.name)
+        box.append(ent)
+        btns = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.add_css_class("if-pill-btn")
+        cancel.connect("clicked", lambda _b: dlg.close())
+        ok = Gtk.Button(label="Rename")
+        ok.add_css_class("if-nav-btn-active")
+
+        def do_rename(*_a: Any) -> None:
+            nm = ent.get_text().strip()
+            if not nm or "/" in nm or nm == p.name:
+                dlg.close()
+                return
+            try:
+                p.rename(p.parent / nm)
+                dlg.close()
+                self._load_directory(self.cur_path(), push_history=False)
+            except Exception as exc:
+                self._toast(f"Rename failed: {exc}")
+
+        ok.connect("clicked", do_rename)
+        ent.connect("activate", do_rename)
+        btns.append(cancel)
+        btns.append(ok)
+        box.append(btns)
+        dlg.set_child(box)
+        dlg.present(self.win)
+        ent.grab_focus()
+        stem_len = len(p.stem) if (not entry["is_dir"] and p.suffix) else len(p.name)
+        ent.select_region(0, stem_len)
+
+    def _trash_entries(self, entries: list[dict[str, Any]]) -> None:
+        if not entries or self.is_trash():
+            return
+        undone_meta: list[dict[str, str]] = []
+        errs = 0
+        for e in entries:
+            try:
+                meta = trash_file_with_undo(e["path"])
+                if meta:
+                    undone_meta.append(meta)
+            except Exception:
+                errs += 1
+        self._load_directory(self.cur_path(), push_history=False)
+        if errs:
+            self._toast(f"Could not trash {errs} item(s)")
+        elif undone_meta:
+            def undo() -> None:
+                for m in undone_meta:
+                    restore_from_trash(m["trash_name"], m["orig_path"])
+                self._load_directory(self.cur_path(), push_history=False)
+
+            self._toast(f"Moved {len(undone_meta)} item(s) to Trash", "Undo", undo)
+
+    def _restore_selected_trash(self) -> None:
+        sel = self._selected_entries()
+        if not sel:
+            self._toast("Select trashed items to restore")
+            return
+        restored = 0
+        for e in sel:
+            if restore_from_trash(e["trash_name"], e.get("orig_path")):
+                restored += 1
+        self._load_directory(self.cur_path(), push_history=False)
+        self._toast(f"Restored {restored} item(s)")
+
+    def _empty_trash_now(self) -> None:
+        count = 0
+        for d in (TRASH_FILES, TRASH_INFO):
+            if not d.is_dir():
+                continue
+            for p in list(d.iterdir()):
+                try:
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink(missing_ok=True)
+                    count += 1
+                except Exception:
+                    pass
+        if self.is_trash():
+            self._load_directory(self.cur_path(), push_history=False)
+        self._toast("Trash emptied" if count else "Trash is already empty")
+
+    def _confirm_perm_delete(self, entries: list[dict[str, Any]]) -> None:
+        if not self.win or not entries:
+            return
+        dlg = Adw.Dialog(title="Delete Permanently")
+        dlg.set_content_width(400)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_top=20, margin_bottom=20, margin_start=20, margin_end=20)
+        ttl = Gtk.Label(label=f"Permanently delete {len(entries)} item(s)?", xalign=0)
+        ttl.add_css_class("title-4")
+        box.append(ttl)
+        sub = Gtk.Label(label="This bypasses Trash and cannot be undone. Press and hold the button to confirm.", xalign=0, wrap=True)
+        sub.add_css_class("if-muted")
+        box.append(sub)
+
+        btns = Gtk.Box(spacing=10, halign=Gtk.Align.END, margin_top=6)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.add_css_class("if-pill-btn")
+        cancel.connect("clicked", lambda _b: dlg.close())
+
+        def do_wipe() -> None:
+            for e in entries:
+                p: Path = e["path"]
+                try:
+                    if p.is_dir() and not p.is_symlink():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink(missing_ok=True)
+                    if e.get("trash_name"):
+                        (TRASH_INFO / f"{e['trash_name']}.trashinfo").unlink(missing_ok=True)
+                except Exception:
+                    pass
+            dlg.close()
+            self._load_directory(self.cur_path(), push_history=False)
+            self._toast(f"Deleted {len(entries)} item(s)")
+
+        hold = HoldConfirmButton("Hold to Delete", self.pal, do_wipe)
+        btns.append(cancel)
+        btns.append(hold)
+        box.append(btns)
+        dlg.set_child(box)
+        dlg.present(self.win)
+
+    def _show_properties(self, entry: dict[str, Any]) -> None:
+        if not self.win:
+            return
+        p: Path = entry["path"]
+        try:
+            st = p.lstat()
+            perms = stat.filemode(st.st_mode)
+            mtime = format_mtime(st.st_mtime)
+        except Exception:
+            perms, mtime = "—", "—"
+        mime = "Folder" if entry["is_dir"] else (mimetypes.guess_type(str(p))[0] or "Unknown")
+
+        dlg = Adw.Dialog(title="Properties")
+        dlg.set_content_width(400)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=20, margin_bottom=20, margin_start=20, margin_end=20)
+        head = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        ic = Gtk.Image.new_from_icon_name(icon_name_for_path(p, entry["is_dir"]))
+        ic.set_pixel_size(44)
+        head.append(ic)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title_box.append(Gtk.Label(label=entry["name"], xalign=0, ellipsize=Pango.EllipsizeMode.END))
+        ml = Gtk.Label(label=mime, xalign=0)
+        ml.add_css_class("if-muted")
+        title_box.append(ml)
+        head.append(title_box)
+        box.append(head)
+        box.append(Gtk.Separator())
+
+        size_val = Gtk.Label(label="Calculating…" if entry["is_dir"] else format_size(entry["size"]), xalign=1, hexpand=True)
+        size_val.add_css_class("if-tnum")
+        for k, v in (
+            ("Location", entry.get("orig_path") if self.is_trash() else str(p.parent)),
+            ("Size", size_val),
+            ("Modified", mtime),
+            ("Permissions", perms),
+        ):
+            r = Gtk.Box(spacing=10)
+            kl = Gtk.Label(label=k, xalign=0)
+            kl.add_css_class("if-muted")
+            r.append(kl)
+            if isinstance(v, Gtk.Widget):
+                r.append(v)
+            else:
+                vl = Gtk.Label(label=v, xalign=1, hexpand=True, selectable=True, ellipsize=Pango.EllipsizeMode.MIDDLE)
+                r.append(vl)
+            box.append(r)
+
+        if entry["is_dir"]:
+            def calc_size() -> None:
+                total = 0
+                try:
+                    for root_d, _ds, fs in os.walk(p):
+                        for fn in fs:
+                            try:
+                                total += (Path(root_d) / fn).lstat().st_size
+                            except OSError:
+                                pass
+                except Exception:
+                    pass
+                GLib.idle_add(lambda: (size_val.set_text(format_size(total)), False)[1])
+
+            threading.Thread(target=calc_size, daemon=True).start()
+
+        close_b = Gtk.Button(label="Close", halign=Gtk.Align.END, margin_top=6)
+        close_b.add_css_class("if-pill-btn")
+        close_b.connect("clicked", lambda _b: dlg.close())
+        box.append(close_b)
+        dlg.set_child(box)
+        dlg.present(self.win)
+
+    # ===== KEYBOARD SHORTCUTS =====
+    def _on_key_pressed(self, _ctrl: Gtk.EventControllerKey, keyval: int, _kc: int, state: Gdk.ModifierType) -> bool:
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        alt = bool(state & Gdk.ModifierType.ALT_MASK)
+
+        if ctrl and keyval in (Gdk.KEY_l, Gdk.KEY_L):
+            self._enter_path_edit()
+            return True
+        if ctrl and keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self._toggle_search(True)
+            return True
+        if ctrl and keyval in (Gdk.KEY_t, Gdk.KEY_T):
+            self._new_tab(self.cur_path() if not self.is_trash() else str(HOME))
+            return True
+        if ctrl and keyval in (Gdk.KEY_w, Gdk.KEY_W):
+            self._close_tab(self.active_tab)
+            return True
+        if ctrl and shift and keyval in (Gdk.KEY_n, Gdk.KEY_N):
+            self._prompt_new_folder()
+            return True
+        if ctrl and keyval in (Gdk.KEY_h, Gdk.KEY_H):
+            self._toggle_hidden()
+            return True
+        if ctrl and keyval in (Gdk.KEY_c, Gdk.KEY_C):
+            self._set_clipboard(self._selected_entries(), cut=False)
+            return True
+        if ctrl and keyval in (Gdk.KEY_x, Gdk.KEY_X):
+            self._set_clipboard(self._selected_entries(), cut=True)
+            return True
+        if ctrl and keyval in (Gdk.KEY_v, Gdk.KEY_V):
+            self._paste_clipboard()
+            return True
+        if alt and keyval == Gdk.KEY_Left:
+            self._go_back()
+            return True
+        if alt and keyval == Gdk.KEY_Right:
+            self._go_forward()
+            return True
+        if alt and keyval == Gdk.KEY_Up:
+            self._go_up()
+            return True
+        if keyval == Gdk.KEY_F2:
+            sel = self._selected_entries()
+            if sel:
+                self._prompt_rename(sel[0])
+            return True
+        if keyval == Gdk.KEY_Delete:
+            sel = self._selected_entries()
+            if sel:
+                if shift or self.is_trash():
+                    self._confirm_perm_delete(sel)
+                else:
+                    self._trash_entries(sel)
+            return True
+        if keyval == Gdk.KEY_Escape and self.search_revealer and self.search_revealer.get_reveal_child():
+            self._toggle_search(False)
+            return True
+        return False
+
+
+def main() -> int:
+    init_dir = sys.argv[1] if len(sys.argv) > 1 else ""
+    app = IronFilesApp(initial_dir=init_dir)
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

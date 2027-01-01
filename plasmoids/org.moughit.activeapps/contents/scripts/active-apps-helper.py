@@ -19,6 +19,18 @@ PROTECTED_COMMS = {
     "pipewire", "wireplumber", "NetworkManager", "xdg-desktop-por",
 }
 
+CACHE_FILE = Path.home() / ".cache/moughit-activeapps/cache.json"
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
 
 def format_uptime(pid: int) -> str:
     try:
@@ -47,24 +59,32 @@ def get_prop(bus, service: str, path: str, iface: str, prop: str):
     try:
         obj = bus.get_object(service, path)
         pi = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
-        return pi.Get(iface, prop, timeout=0.6)
+        return pi.Get(iface, prop, timeout=0.15)
     except Exception:
         return None
 
 
-def get_sni_prop(bus, service: str, path: str, prop: str):
+def get_sni_props(bus, service: str, path: str) -> tuple[str, str, str]:
+    obj = bus.get_object(service, path)
+    pi = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
     for iface in ("org.kde.StatusNotifierItem", "org.freedesktop.StatusNotifierItem"):
-        val = get_prop(bus, service, path, iface, prop)
-        if val is not None:
-            return str(val)
-    return ""
+        try:
+            props = pi.GetAll(iface, timeout=0.15)
+            return (
+                str(props.get("Id", "")),
+                str(props.get("Title", "")),
+                str(props.get("IconName", "")),
+            )
+        except Exception:
+            continue
+    return ("", "", "")
 
 
 def get_pid(bus, service: str) -> int:
     try:
         obj = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
         iface = dbus.Interface(obj, "org.freedesktop.DBus")
-        return int(iface.GetConnectionUnixProcessID(service, timeout=0.6))
+        return int(iface.GetConnectionUnixProcessID(service, timeout=0.15))
     except Exception:
         return 0
 
@@ -74,7 +94,7 @@ def list_removable_drives():
     try:
         r = subprocess.run(
             ["lsblk", "-J", "-o", "NAME,LABEL,MOUNTPOINT,RM,SIZE,TRAN,TYPE"],
-            capture_output=True, text=True, timeout=1.5,
+            capture_output=True, text=True, timeout=0.6,
         )
         if r.returncode != 0:
             return drives
@@ -176,9 +196,7 @@ def cmd_list():
                     continue
                 service, rest = item.split("/", 1)
                 path = "/" + rest
-                sni_id = get_sni_prop(bus, service, path, "Id")
-                title = get_sni_prop(bus, service, path, "Title")
-                icon = get_sni_prop(bus, service, path, "IconName")
+                sni_id, title, icon = get_sni_props(bus, service, path)
                 pid = get_pid(bus, service)
                 comm = ""
                 if pid > 0:
@@ -204,7 +222,22 @@ def cmd_list():
             pass
 
     drives = list_removable_drives()
-    print(json.dumps({"apps": apps, "drives": drives}, ensure_ascii=False))
+    payload = {"apps": apps, "drives": drives}
+    _atomic_write_json(CACHE_FILE, payload)
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+def cmd_cached():
+    try:
+        if CACHE_FILE.is_file():
+            txt = CACHE_FILE.read_text(encoding="utf-8").strip()
+            if txt:
+                json.loads(txt)
+                print(txt)
+                return
+    except Exception:
+        pass
+    print('{"apps": [], "drives": []}')
 
 
 def cmd_activate(service: str, path: str):
@@ -245,6 +278,8 @@ def cmd_stop(pid_str: str):
 def main():
     if len(sys.argv) < 2 or sys.argv[1] == "--list":
         cmd_list()
+    elif sys.argv[1] == "--cached":
+        cmd_cached()
     elif sys.argv[1] == "--activate" and len(sys.argv) >= 4:
         cmd_activate(sys.argv[2], sys.argv[3])
     elif sys.argv[1] == "--stop" and len(sys.argv) >= 3:

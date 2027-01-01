@@ -31,5 +31,14 @@
     <entry name="hoverHighlight" type="Bool">
       <default>false</default>
     </entry>
+    <entry name="showPylonLauncher" type="Bool">
+      <default>false</default>
+    </entry>
+    <entry name="surfaceColor" type="String">
+      <default>#1E1E38</default>
+    </entry>
+    <entry name="secondaryAccent" type="String">
+      <default>#F2B8D0</default>
+    </entry>
   </group>
 </kcfg>

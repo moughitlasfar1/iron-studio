@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Iron Files
+Comment=Material 3 Expressive File Manager for Pylon OS
+Exec=@LOCAL_BIN@/iron-files %U
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupWMClass=iron-files
+Keywords=files;folders;explorer;manager;pylon;iron;

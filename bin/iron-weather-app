@@ -85,19 +85,32 @@ def atomic_write_json(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
-def load_accent_color() -> str:
+def load_active_palette() -> dict[str, str]:
+    pal = {
+        "bg": "#1E1E38",
+        "surface": "#262646",
+        "rim": "#383861",
+        "accent": "#B8B4F2",
+        "text": "#ECEBFF",
+        "muted": "#A8A4CC",
+    }
     try:
         if IRON_STUDIO_ACTIVE.is_file():
             pid = IRON_STUDIO_ACTIVE.read_text(encoding="utf-8").strip()
             prof = IRON_STUDIO_PROFILES / f"{pid}.json"
             if prof.is_file():
                 d = json.loads(prof.read_text(encoding="utf-8"))
-                hx = str(d.get("accent_color", "")).strip()
-                if re.fullmatch(r"#[0-9a-fA-F]{6}", hx):
-                    return hx
+                for src_k, dst_k in (("surface_bg", "bg"), ("hover_bg", "surface"), ("rim_color", "rim"), ("accent_color", "accent"), ("text_color", "text"), ("muted_color", "muted")):
+                    hx = str(d.get(src_k, "")).strip()
+                    if re.fullmatch(r"#[0-9a-fA-F]{6}", hx):
+                        pal[dst_k] = hx
     except Exception:
         pass
-    return "#94e2d5"
+    return pal
+
+
+def load_accent_color() -> str:
+    return load_active_palette()["accent"]
 
 
 def hex_to_rgb(hx: str) -> tuple[int, int, int]:
@@ -276,52 +289,60 @@ def temp_to_rgb(t: float, global_min: float, global_max: float) -> tuple[float, 
 
 
 def make_css(accent: str) -> str:
+    pal = load_active_palette()
     r, g, b = hex_to_rgb(accent)
+    rr, rg, rb = hex_to_rgb(pal["rim"])
+    bg = pal["bg"]
+    surf = pal["surface"]
+    text = pal["text"]
+    muted = pal["muted"]
+    luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    on_acc = "#1E1E38" if luma > 0.58 else "#FFFFFF"
     return f"""
     * {{
         text-shadow: none;
     }}
     window, .background {{
-        background-color: #0b0d12;
-        color: #e4eaf8;
+        background-color: {bg};
+        color: {text};
     }}
     headerbar {{
-        background-color: #0b0d12;
-        border-bottom: 1px solid rgba(205, 214, 244, 0.08);
+        background-color: {bg};
+        border-bottom: 1px solid rgba({rr}, {rg}, {rb}, 0.85);
         box-shadow: none;
     }}
     .iw-sidebar {{
-        background-color: #0e1017;
-        border-right: 1px solid rgba(205, 214, 244, 0.09);
+        background-color: {bg};
+        border-right: 1px solid rgba({rr}, {rg}, {rb}, 0.85);
     }}
     .iw-card {{
-        background-color: #141822;
-        border: 1px solid rgba(205, 214, 244, 0.10);
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.90);
         border-radius: 20px;
         box-shadow: none;
     }}
     .iw-hero-card {{
-        background-color: #141822;
-        border: 1px solid rgba({r}, {g}, {b}, 0.24);
+        background-color: {surf};
+        border: 1px solid rgba({r}, {g}, {b}, 0.34);
         border-radius: 22px;
         box-shadow: none;
     }}
     .iw-stat-pill {{
-        background-color: #191f2d;
-        border: 1px solid rgba(205, 214, 244, 0.09);
+        background-color: {bg};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.80);
         border-radius: 14px;
     }}
     .iw-city-card {{
-        background-color: #141822;
-        border: 1px solid rgba(205, 214, 244, 0.09);
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.80);
         border-radius: 16px;
         padding: 10px 12px;
     }}
     .iw-city-card:hover {{
-        background-color: #1a2030;
+        background-color: rgba({r}, {g}, {b}, 0.08);
     }}
     .iw-city-card-active {{
-        background-color: rgba({r}, {g}, {b}, 0.12);
+        background-color: rgba({r}, {g}, {b}, 0.14);
         border: 1.5px solid {accent};
         border-radius: 16px;
         padding: 10px 12px;
@@ -329,7 +350,7 @@ def make_css(accent: str) -> str:
     .iw-city-ctrl {{
         background-color: transparent;
         border: none;
-        color: #8f9ab8;
+        color: {muted};
         border-radius: 8px;
         min-width: 24px;
         min-height: 24px;
@@ -337,40 +358,40 @@ def make_css(accent: str) -> str:
         box-shadow: none;
     }}
     .iw-city-ctrl:hover {{
-        background-color: rgba(205, 214, 244, 0.12);
-        color: #eef2ff;
+        background-color: rgba({r}, {g}, {b}, 0.16);
+        color: {text};
     }}
     .iw-city-ctrl:disabled {{
-        color: rgba(143, 154, 184, 0.28);
+        color: rgba(168, 164, 204, 0.28);
     }}
     .iw-temp-hero {{
         font-size: 56px;
         font-weight: 700;
-        color: #f3f6ff;
+        color: {text};
         font-variant-numeric: tabular-nums;
         letter-spacing: -1.5px;
     }}
     .iw-city-hero {{
         font-size: 24px;
         font-weight: 700;
-        color: #f3f6ff;
+        color: {text};
     }}
     .iw-tnum {{
         font-variant-numeric: tabular-nums;
     }}
     .iw-muted {{
-        color: #9aa4c0;
+        color: {muted};
         font-size: 12px;
     }}
     .iw-label-cap {{
-        color: #8c96b3;
+        color: {muted};
         font-size: 11px;
         font-weight: 700;
         letter-spacing: 0.8px;
     }}
     .iw-badge {{
-        background-color: rgba({r}, {g}, {b}, 0.14);
-        border: 1px solid rgba({r}, {g}, {b}, 0.32);
+        background-color: rgba({r}, {g}, {b}, 0.16);
+        border: 1px solid rgba({r}, {g}, {b}, 0.36);
         color: {accent};
         border-radius: 999px;
         padding: 3px 10px;
@@ -388,51 +409,51 @@ def make_css(accent: str) -> str:
         font-weight: 600;
     }}
     .iw-rain-pct {{
-        color: #89b4fa;
+        color: {accent};
         font-size: 12px;
         font-weight: 600;
         font-variant-numeric: tabular-nums;
     }}
     .iw-accent-btn {{
         background-color: {accent};
-        color: #0b0d12;
+        color: {on_acc};
         font-weight: 700;
         border-radius: 12px;
         padding: 5px 12px;
         box-shadow: none;
     }}
     .iw-icon-btn {{
-        background-color: #141822;
-        border: 1px solid rgba(205, 214, 244, 0.12);
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.90);
         border-radius: 12px;
         padding: 5px 10px;
-        color: #dce4f7;
+        color: {text};
         box-shadow: none;
     }}
     .iw-icon-btn:hover {{
-        background-color: #1c2231;
+        background-color: rgba({r}, {g}, {b}, 0.12);
     }}
     .iw-sun-pill {{
-        background-color: #191f2d;
-        border: 1px solid rgba(250, 179, 135, 0.24);
+        background-color: {bg};
+        border: 1px solid rgba(250, 179, 135, 0.28);
         border-radius: 14px;
         padding: 8px 12px;
     }}
     .iw-meta-pill {{
-        background-color: #191f2d;
-        border: 1px solid rgba(205, 214, 244, 0.09);
+        background-color: {bg};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.80);
         border-radius: 12px;
         padding: 7px 10px;
     }}
     .iw-search-row {{
-        background-color: #141822;
-        border: 1px solid rgba(205, 214, 244, 0.10);
+        background-color: {surf};
+        border: 1px solid rgba({rr}, {rg}, {rb}, 0.85);
         border-radius: 14px;
         padding: 9px 12px;
     }}
     .iw-search-row:hover {{
         background-color: rgba({r}, {g}, {b}, 0.10);
-        border-color: rgba({r}, {g}, {b}, 0.40);
+        border-color: rgba({r}, {g}, {b}, 0.45);
     }}
     """
 
@@ -867,11 +888,53 @@ class IronWeatherApp(Adw.Application):
         Adw.Application.do_startup(self)
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
         Gtk.Window.set_default_icon_name("weather-few-clouds")
-        cp = Gtk.CssProvider()
-        cp.load_from_string(make_css(self.accent))
+        self._css_provider = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), cp, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            Gdk.Display.get_default(), self._css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
+        self._profile_sig = self._active_profile_sig()
+        self.reload_theme()
+
+    @staticmethod
+    def _active_profile_sig() -> tuple[int, int, str]:
+        try:
+            if IRON_STUDIO_ACTIVE.is_file():
+                st = IRON_STUDIO_ACTIVE.stat()
+                return (st.st_mtime_ns, st.st_size, IRON_STUDIO_ACTIVE.read_text(encoding="utf-8").strip())
+        except Exception:
+            pass
+        return (0, 0, "")
+
+    def reload_theme(self) -> None:
+        pal = load_active_palette()
+        self.accent = pal["accent"]
+        r, g, b = hex_to_rgb(self.accent)
+        luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+        bg_r, bg_g, bg_b = hex_to_rgb(pal["bg"])
+        is_light = (0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b) / 255.0 > 0.58
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_LIGHT if is_light else Adw.ColorScheme.FORCE_DARK
+        )
+        if self._css_provider:
+            self._css_provider.load_from_string(make_css(self.accent))
+        if self.hourly_chart:
+            self.hourly_chart.accent = self.accent
+            self.hourly_chart.queue_draw()
+        if self.solar_arc:
+            self.solar_arc.accent = self.accent
+            self.solar_arc.queue_draw()
+        if self.daily_box:
+            # Redraw 7-day range bars cleanly
+            self._render_selected()
+
+    def _check_profile_change(self) -> bool:
+        if not self.win or not self.win.get_visible():
+            return True
+        sig = self._active_profile_sig()
+        if sig != getattr(self, "_profile_sig", None) and sig[2]:
+            self._profile_sig = sig
+            self.reload_theme()
+        return True
 
     def do_activate(self) -> None:
         if self.win:
@@ -881,6 +944,7 @@ class IronWeatherApp(Adw.Application):
         self.win = Adw.ApplicationWindow(application=self, title="Iron Weather")
         self.win.set_default_size(1080, 810)
         self.win.set_size_request(860, 620)
+        GLib.timeout_add(1500, self._check_profile_change)
 
         self.toast_overlay = Adw.ToastOverlay()
         self.win.set_content(self.toast_overlay)
